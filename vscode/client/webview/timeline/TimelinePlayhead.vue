@@ -16,19 +16,14 @@ function markerX(position: bigint | null) {
 }
 const backgroundX = computed(() => markerX(playback.backgroundPlayhead.value));
 const foregroundX = computed(() => markerX(playback.foregroundPlayhead.value));
+const sharedPosition = computed(() => foregroundX.value !== null && foregroundX.value === backgroundX.value);
+const foregroundClass = computed(() => sharedPosition.value ? "background-playhead" : "foreground-playhead");
+const foregroundLabel = computed(() => sharedPosition.value ? "Foreground and background playheads" : "Foreground playhead");
 const rulerPath = computed(() => props.rulerHeight === undefined ? undefined : rulerPlayheadPath(props.rulerHeight));
 </script>
 
 <template>
-    <template v-if="foregroundX !== null && foregroundX !== backgroundX">
-        <svg v-if="rulerPath" :x="foregroundX" width="1" height="100%" overflow="visible" class="timeline-playhead foreground-playhead"
-            role="img" aria-label="Foreground playhead">
-            <path :d="rulerPath" />
-        </svg>
-        <line v-else :x1="foregroundX" :x2="foregroundX" y1="0" y2="100%" class="timeline-playhead foreground-playhead"
-            vector-effect="non-scaling-stroke" role="img" aria-label="Foreground playhead" />
-    </template>
-    <template v-if="backgroundX !== null">
+    <template v-if="backgroundX !== null && !sharedPosition">
         <svg v-if="rulerPath" :x="backgroundX" width="1" height="100%" overflow="visible"
             class="timeline-playhead background-playhead" role="img" aria-label="Background playhead">
             <path :d="rulerPath" />
@@ -36,12 +31,20 @@ const rulerPath = computed(() => props.rulerHeight === undefined ? undefined : r
         <line v-else :x1="backgroundX" :x2="backgroundX" y1="0" y2="100%" class="timeline-playhead background-playhead"
             vector-effect="non-scaling-stroke" role="img" aria-label="Background playhead" />
     </template>
+    <template v-if="foregroundX !== null">
+        <svg v-if="rulerPath" :x="foregroundX" width="1" height="100%" overflow="visible" class="timeline-playhead"
+            :class="foregroundClass" role="img" :aria-label="foregroundLabel">
+            <path :d="rulerPath" />
+        </svg>
+        <line v-else :x1="foregroundX" :x2="foregroundX" y1="0" y2="100%" class="timeline-playhead"
+            :class="foregroundClass" vector-effect="non-scaling-stroke" role="img" :aria-label="foregroundLabel" />
+    </template>
 </template>
 
 <style scoped>
 .timeline-playhead { pointer-events: none; }
 .background-playhead { color: var(--iv-background-playhead); opacity: .65; }
-.foreground-playhead { color: var(--iv-lane-ruler-tick); }
+.foreground-playhead { color: color-mix(in srgb, var(--vscode-foreground) 55%, transparent); }
 line.timeline-playhead { stroke: currentColor; }
 .timeline-playhead path { fill: currentColor; }
 </style>

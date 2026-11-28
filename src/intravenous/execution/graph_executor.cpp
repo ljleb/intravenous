@@ -156,6 +156,14 @@ bool requires_prepared_playback(CompiledGraph const& graph) noexcept
         || !plan.tick_runtime.random_access_event_inputs.empty();
 }
 
+bool uses_playback_windows(graph_jit::BackgroundEvaluationPlan const& plan) noexcept
+{
+    return !plan.tick_sequential_inputs.empty()
+        || std::ranges::any_of(plan.tick_runtime.sample_captures, [&](auto const& capture) {
+            return plan.ports[capture.port].continuous_geometry.value_type == continuous_value_type_id_v<Sample>;
+        });
+}
+
 bool prepare_before_activation(CompiledGraph const& graph) noexcept
 {
     return requires_prepared_playback(graph)
@@ -181,6 +189,10 @@ bool reset_playback_reads_recordings(
     append(tick.sequential_event_inputs);
     append(tick.random_access_sample_inputs);
     append(tick.random_access_event_inputs);
+    for (auto const& capture : tick.sample_captures) {
+        if (plan.ports[capture.port].continuous_geometry.value_type == continuous_value_type_id_v<Sample>)
+            roots.push_back(capture.port);
+    }
     if (roots.empty()) return false;
 
     auto const dependencies = background_recording_dependencies(graph, roots, data);
@@ -1783,7 +1795,8 @@ bool GraphExecutor::playback_ready(CompiledGraph const& graph,
     auto const& plan = graph.background_evaluation_plan;
     auto const extent = demand.paused ? 1 : demand.foreground_project_range.empty()
         ? graph.specialization.block_size : demand.foreground_project_range.extent;
-    return plan.tick_sequential_inputs.empty() || persisted.prepares({demand.background_position, extent});
+    return (plan.tick_sequential_inputs.empty() && !persisted.has_recorded_samples())
+        || persisted.prepares({demand.background_position, extent});
 }
 
 bool GraphExecutor::activate_pending_at(PlaybackDemand const& applied, PlaybackDemand const* candidate,
@@ -2158,11 +2171,11 @@ GraphExecutor::evaluate_generation(
         auto selected = RealtimePersistedState::prepare_owned(generation.graph->project_generation,
             background.prepared_data, background.prepared_materialization);
         if (auto leased = measure_playback_preparation(PlaybackPreparationPhase::select_foreground_payload, [&] {
-                return selected->select_payload(generation.graph->background_evaluation_plan, persisted_data_);
+                return selected->select_payload(generation.graph->background_evaluation_plan,
+                    persisted_data_, background.tick_materialization_demand);
             }); !leased)
             return std::unexpected(std::move(leased.error()));
         PlaybackPreparationMetrics::Interval publish{PlaybackPreparationPhase::publish_foreground_snapshot};
-        selected->set_prepared_playback(background.tick_materialization_demand);
         complete_deferred_inputs();
         generation.prepared_initial_states.publish(std::move(selected));
     }
@@ -2171,12 +2184,12 @@ GraphExecutor::evaluate_generation(
         if (auto captured = published_state->capture_current(); !captured) {
             persisted_state_error.emplace(std::move(captured.error()));
         } else if (auto leased = measure_playback_preparation(PlaybackPreparationPhase::select_foreground_payload, [&] {
-                return published_state->select_payload(generation.graph->background_evaluation_plan, persisted_data_);
+                return published_state->select_payload(generation.graph->background_evaluation_plan,
+                    persisted_data_, background.tick_materialization_demand);
             }); !leased) {
             persisted_state_error.emplace(std::move(leased.error()));
         } else {
             PlaybackPreparationMetrics::Interval publish{PlaybackPreparationPhase::publish_foreground_snapshot};
-            published_state->set_prepared_playback(background.tick_materialization_demand);
             complete_deferred_inputs();
             if (prepare_before_activation(*generation.graph)
                 && generation.activation.load(std::memory_order_acquire) != ExecutionGeneration::Activation::active)
@@ -2264,7 +2277,7 @@ GraphExecutor::BackgroundExecutor::prepare_playback(ExecutionGeneration& target)
         auto const lookahead = block * lookahead_blocks;
         background.tick_materialization_demand = {};
         refill_demand = {};
-        if (plan.tick_sequential_inputs.empty()) return;
+        if (!uses_playback_windows(plan)) return;
         for (auto const& entry : selections) {
             if (entry.foreground_project_range.empty()) continue;
             auto const extent = entry.paused ? 1 : entry.foreground_project_range.extent;
@@ -2285,7 +2298,7 @@ GraphExecutor::BackgroundExecutor::prepare_playback(ExecutionGeneration& target)
         }
     };
     auto prepare = [&]() -> Result {
-        background.tick_materialization_required = !plan.tick_sequential_inputs.empty()
+        background.tick_materialization_required = uses_playback_windows(plan)
             && std::ranges::any_of(refill_demand, [&](auto range) {
                 return !background.materialized_tick_coverage.contains(range);
             });
@@ -2463,7 +2476,8 @@ GraphExecutor::BackgroundExecutor::process_available_work()
         if (!current.background_initialized) {
             current.initialize_first_background_generation();
         }
-        if (requires_prepared_playback(*current.graph)
+        if ((requires_prepared_playback(*current.graph)
+                || uses_playback_windows(current.graph->background_evaluation_plan))
             && !current.successor()) return prepare_playback(current);
         current.background.select_inputs();
         if ((current.background.reconciliation_required
@@ -2934,9 +2948,8 @@ std::unique_ptr<RealtimePersistedState> GraphExecutor::prepare_early_tick_inputs
         throw std::runtime_error("early Tick tap preparation did not produce a coherent view");
     auto selection = RealtimePersistedState::prepare_owned(graph.project_generation,
         std::move(result->prepared_data), std::move(result->prepared_materialization));
-    if (auto leased = selection->select_payload(graph.background_evaluation_plan, persisted_data_); !leased)
+    if (auto leased = selection->select_payload(graph.background_evaluation_plan, persisted_data_, playback); !leased)
         throw std::runtime_error(leased.error());
-    selection->set_prepared_playback(std::move(playback));
     return selection;
 }
 
@@ -3127,7 +3140,7 @@ void GraphExecutor::tick_block(GlobalIndex sample_index, std::size_t block_size)
     auto& generation = realtime_execution_generation();
     if (!generation.realtime_initialized)
         throw std::logic_error("direct Tick requires initialized realtime storage");
-    if (!generation.graph->background_evaluation_plan.tick_sequential_inputs.empty()) {
+    if (uses_playback_windows(generation.graph->background_evaluation_plan)) {
         requested_playback_index_.store(sample_index.bits(), std::memory_order_release);
         publish_playback_demand({});
         background_executor_.work_signal().notify_work();

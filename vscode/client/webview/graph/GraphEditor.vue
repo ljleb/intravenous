@@ -253,6 +253,8 @@ const pointerLock = new KnobPointerLock<Point>({
 }, (message) => {
     objectDrag?.trace?.log("Pointer lock failed", { message });
     pointerLockError = message; publishInteractionHint();
+    const id = objectDrag?.pointerId ?? knobDrag?.pointerId;
+    if (id !== undefined && !surface.value?.hasPointerCapture(id)) pointerLock.cancel(message);
 });
 watch(beats.version, () => {
     // Graph replacement, undo, or a failed edit can end the gesture before mouseup.
@@ -282,7 +284,8 @@ function startPointerInput(event: PointerEvent, element: HTMLElement, origin: Po
         cancel: (reason) => pointerLock.cancel(reason),
         denied: (reason) => {
             pointerLockError = reason;
-            if (!element.hasPointerCapture(id)) pointerLock.cancel(reason);
+            if (element.hasPointerCapture(id)) pointerLock.requestBrowserLock(id);
+            else pointerLock.cancel(reason);
             publishInteractionHint();
         },
     });

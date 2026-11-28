@@ -99,7 +99,8 @@ RealtimePersistedState::capture_current()
 }
 
 std::expected<void, std::string> RealtimePersistedState::select_payload(
-    graph_jit::BackgroundEvaluationPlan const& plan, PersistedDataStore& store)
+    graph_jit::BackgroundEvaluationPlan const& plan, PersistedDataStore& store,
+    IndexCoverage const& playback)
 {
     try {
         std::vector<PersistedPayloadSelection> selected;
@@ -124,6 +125,28 @@ std::expected<void, std::string> RealtimePersistedState::select_payload(
         append(plan.tick_runtime.sequential_event_inputs, PortKind::event);
         append(plan.tick_runtime.random_access_sample_inputs, PortKind::sample);
         append(plan.tick_runtime.random_access_event_inputs, PortKind::event);
+        // A buffered Sample output also uses recorded values in its own
+        // capture callback when the node leaves the output untouched.
+        for (graph_jit::PortStorageIndex index = 0; index < plan.storage.ports.size(); ++index) {
+            auto const& storage = plan.storage.ports[index];
+            if (storage.storage != graph_jit::PortStorageKind::persisted_data || !storage.output_port) continue;
+            auto const& output = plan.ports[*storage.output_port];
+            if (!output.persisted_tick_output || output.kind != PortKind::sample
+                || output.continuous_geometry.value_type != continuous_value_type_id_v<Sample>) continue;
+            auto const handle = store.resolve_output(persisted_output_id(plan, index, generation_));
+            auto const* recorded = data().find_sample_coverage(handle, storage.sample_layout, storage.continuous_geometry);
+            if (!recorded || recorded->empty()) continue;
+            has_recorded_samples_ = true;
+            if (std::ranges::find(selected, handle, &PersistedPayloadSelection::output) != selected.end()) continue;
+            IndexCoverage capture;
+            for (auto const range : playback) {
+                auto const native = FractionalGlobalIndexRange::from_global_range(range)
+                    .try_project_onto_lattice(output.absolute_pace_exponent);
+                if (!native) return std::unexpected("recording playback range cannot be projected onto its port lattice");
+                capture.include({GlobalIndex::from_bits(native->begin_index_bits), native->count});
+            }
+            selected.push_back({handle, std::move(capture)});
+        }
         std::vector<PersistedOutputHandle> outputs;
         for (auto const& selection : selected) outputs.push_back(selection.output);
         if (owned_data_) {
@@ -135,6 +158,8 @@ std::expected<void, std::string> RealtimePersistedState::select_payload(
             data_.select_outputs(outputs);
             data_.retain_payload(selected);
         }
+        recording_residency_ = data().prepare_recording_residency(store);
+        prepared_playback_ = playback;
         return {};
     } catch (std::exception const& error) {
         return std::unexpected(error.what());

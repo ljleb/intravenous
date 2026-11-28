@@ -568,7 +568,8 @@ function beginMiddleDrag(event: PointerEvent) {
         cancel: () => endMiddleDrag(),
         denied: (reason) => {
             middlePointerLockError = reason;
-            if (!surface.hasPointerCapture(id)) endMiddleDrag();
+            if (surface.hasPointerCapture(id)) middlePointerLock.requestBrowserLock(id);
+            else endMiddleDrag();
         },
     });
     lockedTravel = { x: 0, y: 0 };

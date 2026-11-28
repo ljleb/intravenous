@@ -184,6 +184,35 @@ test("a denied first press can retry after native focus arrives, but an external
     assert.deepEqual(ends, [[1, null]]);
 });
 
+test("a native refusal can request browser lock for the same live press", () => {
+    const { owner, requests, moves, lock, ends } = harness();
+    const origin = { x: 20, y: 30 };
+    owner.start(7, origin, false);
+    owner.retryAfterFocus();
+    owner.requestBrowserLock(8);
+    assert.equal(requests(), 0);
+    owner.requestBrowserLock(7);
+    owner.requestBrowserLock(7);
+    assert.equal(requests(), 1);
+    assert.equal(owner.suppressPointerCancellation(), true);
+    lock(true);
+    assert.equal(owner.move(500), true);
+    owner.release(7, { x: 99, y: 99 });
+    owner.requestBrowserLock(7);
+    assert.equal(requests(), 1);
+    assert.deepEqual(moves, [[7, 500]]);
+    assert.deepEqual(ends, [[7, origin]]);
+});
+
+test("a refusal after release cannot start browser lock", () => {
+    const { owner, requests, lockOrigins } = harness();
+    owner.start(7, { x: 20, y: 30 }, false);
+    owner.release(7, { x: 21, y: 31 });
+    owner.requestBrowserLock(7);
+    assert.equal(requests(), 0);
+    assert.deepEqual(lockOrigins, [null]);
+});
+
 test("relative travel remains unbounded while locked", () => {
     const { owner, lock, errors, moves } = harness();
     owner.start(1, { x: 100, y: 100 }); lock(true);

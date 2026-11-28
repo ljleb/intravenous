@@ -1474,7 +1474,7 @@ TEST(PersistedDataStore, OverwriteKeepsOneCanonicalConnectedSampleRegion)
     EXPECT_FLOAT_EQ(old_record->at(index(-2), 0), 6.0f);
 }
 
-TEST(PersistedDataStore, AdjacentRecordingBlocksExposeOneContiguousRegion)
+TEST(PersistedDataStore, AdjacentRecordingBlocksCanBeReadAsOneContiguousRegion)
 {
     iv::PersistedDataStore store;
     auto const output = store.resolve_output(
@@ -1499,10 +1499,12 @@ TEST(PersistedDataStore, AdjacentRecordingBlocksExposeOneContiguousRegion)
             iv::continuous_value_type_id_v<iv::Sample>, std::nullopt));
     ASSERT_EQ(regions.size(), 1u);
     EXPECT_EQ(regions.front().range, range(0, 8));
-    auto const region = iv::ContinuousRegion<iv::Sample>{regions.front()};
+    EXPECT_EQ(regions.front().storage, nullptr);
+    auto const selected = snapshot->sample_regions(output, iv::mono_interleaved_channel_layout)
+        .front().contiguous_view();
     for (std::size_t frame = 0; frame < 8; ++frame) {
         EXPECT_FLOAT_EQ(
-            region.at(index(static_cast<std::int64_t>(frame)), 0).value,
+            selected.at(index(static_cast<std::int64_t>(frame)), 0).value,
             static_cast<float>(frame + 1));
     }
 }
@@ -1579,15 +1581,11 @@ TEST(PersistedDataStore,
             iv::continuous_value_type_id_v<iv::Sample>, std::nullopt));
     ASSERT_EQ(views.size(), 1u);
     EXPECT_EQ(views.front().range, range(0, 6144));
-    auto const elements =
-        iv::ContinuousRegion<iv::Sample>{views.front()}.elements();
-    ASSERT_EQ(elements.size(), 6144u);
-    EXPECT_FLOAT_EQ(elements[0].value, 1.0f);
-    EXPECT_FLOAT_EQ(elements[2047].value, 2048.0f);
-    EXPECT_FLOAT_EQ(elements[2048].value, 2049.0f);
-    EXPECT_FLOAT_EQ(elements[4095].value, 4096.0f);
-    EXPECT_FLOAT_EQ(elements[4096].value, 4097.0f);
-    EXPECT_FLOAT_EQ(elements[6143].value, 6144.0f);
+    EXPECT_EQ(views.front().storage, nullptr);
+    auto const selected = current->sample_regions(output, iv::mono_interleaved_channel_layout)
+        .front().contiguous_view();
+    for (auto const frame : {0, 2047, 2048, 4095, 4096, 6143})
+        EXPECT_FLOAT_EQ(selected.at(index(frame), 0).value, frame + 1.0f);
 
     EXPECT_EQ(old->sample_region_views(
         output,
@@ -1960,14 +1958,27 @@ TEST(TickInvocationWorkspace, RejectsAnInvalidRetainedSlotPlanBeforeRealtimeUse)
         std::invalid_argument);
 }
 
+std::unique_ptr<iv::RealtimePersistedState> prepare_recorded_tick(
+    iv::PersistedDataStore& data, iv::graph_jit::BackgroundEvaluationPlan const& plan,
+    iv::IndexCoverage const& playback)
+{
+    auto reader = data.register_reader();
+    auto snapshot = std::make_shared<iv::PersistedDataStore::Snapshot>(reader.pin().snapshot());
+    auto const version = snapshot->version();
+    auto materialization = std::make_shared<iv::TickMaterializationSnapshot>(
+        1, version.semantic, version, std::vector<iv::TickMaterializedSampleInput>{},
+        std::vector<iv::TickMaterializedEventInput>{});
+    auto state = iv::RealtimePersistedState::prepare_owned(1, std::move(snapshot), std::move(materialization));
+    auto prepared = state->select_payload(plan, data, playback);
+    if (!prepared) throw std::runtime_error(prepared.error());
+    return state;
+}
+
 TEST(TickInvocationWorkspace,
      RandomAccessSampleViewReadsARegionAcrossTheSignedOrderingSeam)
 {
     auto plan = direct_tick_plan(iv::PortKind::sample);
     iv::PersistedDataStore data;
-    auto reader = data.register_reader();
-    iv::TickMaterializationStore materializations;
-    auto materialization_reader = materializations.register_reader();
     auto const output = data.resolve_output(
         local_output(iv::PortKind::sample, 0));
     auto const begin = iv::GlobalIndex::from_signed(
@@ -1978,8 +1989,8 @@ TEST(TickInvocationWorkspace,
         iv::PersistedDataPublishResult::published);
 
     iv::TickInvocationWorkspace workspace{plan, 1, data, 4};
-    iv::TickInvocationFrame frame{
-        reader, materialization_reader, workspace};
+    auto prepared = prepare_recorded_tick(data, plan, iv::IndexCoverage{{begin, 4}});
+    iv::TickInvocationFrame frame{*prepared, workspace};
     auto const inputs = static_cast<
         std::span<iv::RandomAccessContinuousInputPort const>>(
         frame.call().random_access_sample_inputs);
@@ -2359,10 +2370,9 @@ TEST(TickInvocationWorkspace,
      UntouchedSamplesPlayRecordingAndWrittenSamplesPublishFromTheSameRing)
 {
     auto plan = direct_tick_plan(iv::PortKind::sample);
+    plan.tick_runtime.random_access_sample_inputs.clear();
+    plan.tick_runtime.nodes.back().random_access_sample_count = 0;
     iv::PersistedDataStore data;
-    auto data_reader = data.register_reader();
-    iv::TickMaterializationStore materializations;
-    auto materialization_reader = materializations.register_reader();
     iv::TickInvocationWorkspace workspace{plan, 1, data, 4};
     iv::ProducerReserve reserve{iv::realtime_produced_block_storage_size};
     iv::AsyncCapacityManager manager{1};
@@ -2386,11 +2396,13 @@ TEST(TickInvocationWorkspace,
     auto seed = data.begin_candidate(1);
     seed.overwrite(sample_region(output, {begin, 1}, 7.0f));
     seed.overwrite(sample_region(output, {begin.advanced_by(2), 2}, 9.0f));
+    seed.overwrite(sample_region(output, range(100, 4), 17.0f));
     ASSERT_EQ(data.publish(std::move(seed)), iv::PersistedDataPublishResult::published);
 
+    auto prepared = prepare_recorded_tick(data, plan, iv::IndexCoverage{{begin, 4}});
+    EXPECT_EQ(prepared->data().find_sample_region(output, index(100)), nullptr);
     {
-        iv::TickInvocationFrame frame{
-            data_reader, materialization_reader, workspace, begin, 4};
+        iv::TickInvocationFrame frame{*prepared, workspace, begin, 4};
         auto const& operation = frame.call().sample_captures.data()[0];
         ASSERT_NE(operation.context, nullptr);
         ASSERT_NE(operation.capture, nullptr);
@@ -2404,7 +2416,7 @@ TEST(TickInvocationWorkspace,
 
     {
         iv::TickInvocationFrame frame{
-            data_reader, materialization_reader, workspace, index(40), 4,
+            *prepared, workspace, index(40), 4,
             {.held_position = begin.advanced_by(2)}};
         auto const& operation = frame.call().sample_captures.data()[0];
         operation.capture(operation.context, &binding, index(40), 4);
@@ -2413,8 +2425,7 @@ TEST(TickInvocationWorkspace,
     EXPECT_TRUE(pending.pin().empty());
 
     {
-        iv::TickInvocationFrame frame{
-            data_reader, materialization_reader, workspace, begin, 4};
+        iv::TickInvocationFrame frame{*prepared, workspace, begin, 4};
         auto const& operation = frame.call().sample_captures.data()[0];
         source = {100.0f, 101.0f, 102.0f, 103.0f, 104.0f, 105.0f, 106.0f, 107.0f};
         binding.disposition = iv::OutputDisposition::written;
@@ -3142,11 +3153,15 @@ TEST(BackgroundEvaluationTransaction,
     ASSERT_EQ(result->status, iv::BackgroundEvaluationStatus::committed);
 
     auto published = reader.pin();
-    auto const regions = published->sample_region_views(
-        output, iv::mono_interleaved_channel_layout, geometry);
+    auto const regions = published->sample_regions(
+        output, iv::mono_interleaved_channel_layout);
     ASSERT_EQ(regions.size(), 1u);
     EXPECT_EQ(regions.front().range, range(20, 2));
-    iv::ContinuousRegion<iv::FFTBlock> region{regions.front()};
+    auto selected = regions.front().selected_view(range(20, 2));
+    iv::ContinuousRegionStorageView view{
+        .storage = selected.storage_data(), .range = selected.range, .geometry = geometry,
+        .channel_layout = selected.layout};
+    iv::ContinuousRegion<iv::FFTBlock> region{view};
     for (std::size_t frame = 0; frame < 2; ++frame) {
         auto const block = region.value(frame);
         ASSERT_EQ(block.size(), 3u);

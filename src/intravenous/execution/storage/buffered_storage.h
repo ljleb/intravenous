@@ -77,6 +77,7 @@ public:
     void release_resident(std::span<std::uintptr_t const> pages) noexcept;
     [[nodiscard]] std::shared_ptr<void const> retain_event_bytes(std::size_t bytes);
     void read(BufferedPage const& page, std::span<std::byte> target) const;
+    void read_at(std::uint64_t file_offset, std::span<std::byte> target) const;
     [[nodiscard]] std::shared_ptr<BufferedPage const> allocate(
         std::span<std::byte const> contents);
 };

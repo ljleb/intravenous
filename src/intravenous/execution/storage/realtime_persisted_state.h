@@ -28,12 +28,14 @@ class RealtimePersistedState {
     std::unique_ptr<TickMaterializationSnapshot> initial_materialization_{};
     std::unique_ptr<PersistedDataStore::Snapshot> initial_data_{};
     std::shared_ptr<PersistedDataStore::Snapshot const> owned_data_{};
+    std::shared_ptr<void const> recording_residency_{};
     // An initial successor can borrow ready deferred input windows. The
     // mailbox reclaims both owners together away from the audio thread.
     std::unique_ptr<RealtimePersistedState> inherited_deferred_state_{};
     std::uint64_t inherited_deferred_ticket_ = 0;
     RealtimePersistedState* returned_next_ = nullptr;
     bool captured_ = false;
+    bool has_recorded_samples_ = false;
     IndexCoverage prepared_playback_{};
 
     RealtimePersistedState(
@@ -80,14 +82,14 @@ public:
     // Background-only finalization. Tick materializations already lease their
     // payload; retain canonical pages only for bindings that read them directly.
     [[nodiscard]] std::expected<void, std::string> select_payload(
-        graph_jit::BackgroundEvaluationPlan const& plan, PersistedDataStore& store);
+        graph_jit::BackgroundEvaluationPlan const& plan, PersistedDataStore& store,
+        IndexCoverage const& playback);
 
-    // Cold preparation sets the exact requested playback positions, including
-    // known gaps. Realtime checks this range without allocating.
-    void set_prepared_playback(IndexCoverage demand) { prepared_playback_ = std::move(demand); }
+    // The selected window includes known gaps. Realtime checks it without allocating.
     [[nodiscard]] bool prepares(GlobalIndexRange range) const noexcept {
         return prepared_playback_.contains(range);
     }
+    [[nodiscard]] bool has_recorded_samples() const noexcept { return has_recorded_samples_; }
 
     void inherit_deferred_playback(std::unique_ptr<RealtimePersistedState> previous,
         std::uint64_t ticket) noexcept

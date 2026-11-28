@@ -70,7 +70,7 @@ TEST(SharedBufferedStorage, CopiedMappingPinsItsPagesAfterItsSnapshotAndOutputRe
     ASSERT_EQ(store.publish(std::move(seed)), PersistedDataPublishResult::published);
     auto reader = store.register_reader();
     auto pin = reader.pin();
-    auto held = pin->find_sample_region(id, at(0))->continuous_values;
+    auto held = pin->find_sample_region(id, at(0))->contiguous_view().continuous_values;
     pin = {};
     for (std::uint64_t revision = 2; revision <= 30; ++revision) {
         auto candidate = store.begin_candidate(revision);
@@ -137,7 +137,7 @@ TEST(SharedBufferedStorage, RecordingVoidPrunesPagesWithoutErasingValidNeighbour
     EXPECT_FLOAT_EQ(pin->find_sample_region(id, at(3 * frames - 1))->at(at(3 * frames - 1), 0).value, 3 * frames);
 }
 
-TEST(SharedBufferedStorage, BoundedMappedWindowsPreserveOneLogicalRegionAndRejectOversizedCompleteViews)
+TEST(SharedBufferedStorage, RecordingWindowsPreserveOneLogicalRegionAndRejectOversizedCompleteViews)
 {
     PersistedDataStore probe;
     auto const page = probe.buffered_storage_usage().page_size;
@@ -153,8 +153,8 @@ TEST(SharedBufferedStorage, BoundedMappedWindowsPreserveOneLogicalRegionAndRejec
     auto pin = reader.pin();
     auto regions = pin->sample_regions(id, mono_interleaved_channel_layout);
     ASSERT_EQ(regions.size(), 1u);
-    ASSERT_NE(regions[0].windows, nullptr);
-    EXPECT_EQ(regions[0].windows->size(), 3u);
+    EXPECT_EQ(regions[0].storage_data(), nullptr);
+    EXPECT_EQ(store.buffered_storage_usage().mapped_runs, 0u);
     EXPECT_THROW((void)regions[0].contiguous_view(), std::length_error);
     auto selected = regions[0].selected_view(span(3 * frames, frames));
     EXPECT_FLOAT_EQ(selected.at(at(3 * frames), 0).value, 10 + 3 * frames);
@@ -163,41 +163,60 @@ TEST(SharedBufferedStorage, BoundedMappedWindowsPreserveOneLogicalRegionAndRejec
     erase.erase_output(id);
     ASSERT_EQ(store.publish(std::move(erase)), PersistedDataPublishResult::published);
     (void)store.reclaim_retired();
-    EXPECT_EQ(store.buffered_storage_usage().live_page_bytes, page);
-    selected = {};
     EXPECT_EQ(store.buffered_storage_usage().live_page_bytes, 0u);
+    EXPECT_FLOAT_EQ(selected.at(at(3 * frames), 0).value, 10 + 3 * frames);
     EXPECT_EQ(store.buffered_storage_usage().reserved_mapping_bytes, 0u);
 }
 
-TEST(SharedBufferedStorage, PhysicalAndVirtualLimitsCountPinnedOldVersionsAndRollbackFailedViews)
+TEST(SharedBufferedStorage, RecordingWritesRespectPhysicalCapacityHeldByOlderSnapshots)
 {
     PersistedDataStore probe;
     auto const page = probe.buffered_storage_usage().page_size;
-    for (bool physical : {false, true}) {
-        BufferedStorageLimits limits;
-        if (physical) limits.max_backing_bytes = 2 * page;
-        else limits.max_total_mapping_bytes = 2 * page;
-        PersistedDataStore store{limits};
-        auto const id = output(store);
-        auto seed = store.begin_candidate(1);
-        seed.overwrite(samples(id, span(0, 1), 1));
-        ASSERT_EQ(store.publish(std::move(seed)), PersistedDataPublishResult::published);
-        auto reader = store.register_reader();
-        auto old = reader.pin();
-        auto next = store.begin_candidate(2);
-        next.overwrite(samples(id, span(0, 1), 2));
-        ASSERT_EQ(store.publish(std::move(next)), PersistedDataPublishResult::published);
-        {
-            auto rejected = store.begin_candidate(3);
-            EXPECT_THROW(rejected.overwrite(samples(id, span(0, 1), 3)), std::length_error);
-        }
-        EXPECT_FLOAT_EQ(old->find_sample_region(id, at(0))->at(at(0), 0).value, 1);
-        EXPECT_EQ(store.buffered_storage_usage().reserved_mapping_bytes, 2 * page);
-        old = {};
-        (void)store.reclaim_retired();
-        auto retry = store.begin_candidate(3);
-        EXPECT_NO_THROW(retry.overwrite(samples(id, span(0, 1), 3)));
+    BufferedStorageLimits limits;
+    limits.max_backing_bytes = 2 * page;
+    PersistedDataStore store{limits};
+    auto const id = output(store);
+    auto seed = store.begin_candidate(1);
+    seed.overwrite(samples(id, span(0, 1), 1));
+    ASSERT_EQ(store.publish(std::move(seed)), PersistedDataPublishResult::published);
+    auto reader = store.register_reader();
+    auto old = reader.pin();
+    auto next = store.begin_candidate(2);
+    next.overwrite(samples(id, span(0, 1), 2));
+    ASSERT_EQ(store.publish(std::move(next)), PersistedDataPublishResult::published);
+    {
+        auto rejected = store.begin_candidate(3);
+        EXPECT_THROW(rejected.overwrite(samples(id, span(0, 1), 3)), std::length_error);
     }
+    EXPECT_FLOAT_EQ(old->find_sample_region(id, at(0))->at(at(0), 0).value, 1);
+    old = {};
+    (void)store.reclaim_retired();
+    auto retry = store.begin_candidate(3);
+    EXPECT_NO_THROW(retry.overwrite(samples(id, span(0, 1), 3)));
+}
+
+TEST(SharedBufferedStorage, HeldContiguousReadsCountAgainstAggregateMappingCapacity)
+{
+    BufferedStorageLimits limits;
+    limits.max_total_mapping_bytes = PersistedDataStore{}.buffered_storage_usage().page_size;
+    PersistedDataStore store{limits};
+    auto const id = output(store);
+    auto first = store.begin_candidate(1);
+    first.overwrite(samples(id, span(0, 1), 3));
+    ASSERT_EQ(store.publish(std::move(first)), PersistedDataPublishResult::published);
+    auto reader = store.register_reader();
+    auto held = reader.pin()->find_sample_region(id, at(0))->contiguous_view();
+
+    auto replacement = store.begin_candidate(2);
+    replacement.overwrite(samples(id, span(0, 1), 7));
+    ASSERT_EQ(store.publish(std::move(replacement)), PersistedDataPublishResult::published);
+    auto latest = reader.pin();
+    auto const* region = latest->find_sample_region(id, at(0));
+    ASSERT_NE(region, nullptr);
+    EXPECT_THROW((void)region->contiguous_view(), std::length_error);
+    EXPECT_FLOAT_EQ(held.at(at(0), 0).value, 3);
+    held = {};
+    EXPECT_FLOAT_EQ(region->contiguous_view().at(at(0), 0).value, 7);
 }
 
 TEST(SharedBufferedStorage, MappingRunBudgetCountsRunsRatherThanPagesAndChecksProcessHeadroom)
@@ -210,13 +229,33 @@ TEST(SharedBufferedStorage, MappingRunBudgetCountsRunsRatherThanPagesAndChecksPr
     auto seed = store.begin_candidate(1);
     EXPECT_NO_THROW(seed.overwrite(samples(id, span(0, 8 * frames), 1)));
     ASSERT_EQ(store.publish(std::move(seed)), PersistedDataPublishResult::published);
+    auto reader = store.register_reader();
+    auto old = reader.pin();
+    auto dense = old->find_sample_region(id, at(0))->contiguous_view();
     EXPECT_EQ(store.buffered_storage_usage().mapped_runs, 1u);
     auto fragmented = store.begin_candidate(2);
-    EXPECT_THROW(fragmented.overwrite(samples(id, span(frames, 1), 9000)), std::length_error);
+    fragmented.overwrite(samples(id, span(frames, 1), 9000));
+    ASSERT_EQ(store.publish(std::move(fragmented)), PersistedDataPublishResult::published);
+    auto active_reader = store.register_reader();
+    auto active = active_reader.pin();
+    auto const* region = active->find_sample_region(id, at(0));
+    ASSERT_NE(region, nullptr);
+    EXPECT_THROW((void)region->contiguous_view(), std::length_error);
+    auto selection = region->selected_view(span(frames - 1, 3));
+    EXPECT_FLOAT_EQ(selection.at(at(frames - 1), 0).value, frames);
+    EXPECT_FLOAT_EQ(selection.at(at(frames), 0).value, 9000);
+    EXPECT_FLOAT_EQ(selection.at(at(frames + 1), 0).value, frames + 2);
+    EXPECT_FLOAT_EQ(dense.at(at(frames), 0).value, frames + 1);
+    EXPECT_EQ(store.buffered_storage_usage().mapped_runs, 1u);
     limits.process_vma_headroom = std::numeric_limits<std::size_t>::max();
     PersistedDataStore no_headroom{limits};
+    auto const output_without_headroom = output(no_headroom);
     auto blocked = no_headroom.begin_candidate(1);
-    EXPECT_THROW(blocked.overwrite(samples(output(no_headroom), span(0, 1), 1)), std::length_error);
+    blocked.overwrite(samples(output_without_headroom, span(0, 1), 1));
+    ASSERT_EQ(no_headroom.publish(std::move(blocked)), PersistedDataPublishResult::published);
+    auto blocked_reader = no_headroom.register_reader();
+    auto blocked_pin = blocked_reader.pin();
+    EXPECT_THROW((void)blocked_pin->find_sample_region(output_without_headroom, at(0))->contiguous_view(), std::length_error);
     EXPECT_EQ(no_headroom.buffered_storage_usage().reserved_mapping_bytes, 0u);
 }
 
@@ -238,14 +277,19 @@ TEST(SharedBufferedStorage, MappingAndResidencyShareOneProcessScanUntilBudgetNee
         return metrics.snapshot()[static_cast<std::size_t>(phase)].calls;
     };
     auto candidate = store.begin_candidate(1);
+    auto map_sample = [&](std::size_t port) {
+        auto const id = output(store, port);
+        candidate.overwrite(samples(id, span(0, 1)));
+        return candidate.working_snapshot().find_sample_region(id, at(0))->contiguous_view();
+    };
     {
         persisted_data_store_detail::ProcessVmaBudget budget;
-        candidate.overwrite(samples(output(store), span(0, 1)));
+        auto mapped = map_sample(0);
         auto first_lease = store.prepare_resident(first);
         ASSERT_TRUE(first_lease);
         {
             persisted_data_store_detail::ProcessVmaBudget nested;
-            candidate.overwrite(samples(output(store, 1), span(0, 1)));
+            auto nested_view = map_sample(1);
         }
         EXPECT_EQ(calls(PlaybackPreparationPhase::mapping_vma_check), 1u);
         EXPECT_EQ(calls(PlaybackPreparationPhase::residency_vma_check), 0u);
@@ -256,10 +300,10 @@ TEST(SharedBufferedStorage, MappingAndResidencyShareOneProcessScanUntilBudgetNee
         auto second_lease = store.prepare_resident(second);
         ASSERT_TRUE(second_lease);
         EXPECT_EQ(calls(PlaybackPreparationPhase::residency_vma_check), 1u);
-        candidate.overwrite(samples(output(store, 2), span(0, 1)));
+        auto rechecked = map_sample(2);
         EXPECT_EQ(calls(PlaybackPreparationPhase::mapping_vma_check), 1u);
     }
-    candidate.overwrite(samples(output(store, 3), span(0, 1)));
+    auto outside = map_sample(3);
     EXPECT_EQ(calls(PlaybackPreparationPhase::mapping_vma_check), 2u);
 #else
     GTEST_SKIP() << "Linux buffered storage backend";
@@ -292,8 +336,10 @@ TEST(SharedBufferedStorage, StableMappingExperimentKeepsPinnedVersionAcrossPageR
     auto const* after = latest->find_sample_region(output_id, range.begin);
     ASSERT_NE(before, nullptr);
     ASSERT_NE(after, nullptr);
-    EXPECT_EQ(before->at(range.begin, 0).value, 2);
-    EXPECT_EQ(after->at(range.begin, 0).value, 7);
+    auto old_view = before->contiguous_view();
+    auto new_view = after->contiguous_view();
+    EXPECT_EQ(old_view.at(range.begin, 0).value, 2);
+    EXPECT_EQ(new_view.at(range.begin, 0).value, 7);
     EXPECT_EQ(store.buffered_storage_usage().mapped_runs, 1u);
     EXPECT_EQ(metrics.snapshot()[static_cast<std::size_t>(PlaybackPreparationPhase::mmap_backing)].calls, 1u);
 #else

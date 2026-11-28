@@ -378,10 +378,16 @@ void persisted_data_store_detail::BufferedPageAllocator::read(
     BufferedPage const& page,
     std::span<std::byte> target) const
 {
-    PlaybackPreparationMetrics::Interval timing{PlaybackPreparationPhase::read_backing_page, target.size()};
     if (target.size() != page_size_) {
         throw std::invalid_argument("buffered page read has the wrong size");
     }
+    read_at(page.file_offset, target);
+}
+
+void persisted_data_store_detail::BufferedPageAllocator::read_at(
+    std::uint64_t file_offset, std::span<std::byte> target) const
+{
+    PlaybackPreparationMetrics::Interval timing{PlaybackPreparationPhase::read_backing_page, target.size()};
 #if defined(__linux__)
     std::size_t read_bytes = 0;
     while (read_bytes != target.size()) {
@@ -389,7 +395,7 @@ void persisted_data_store_detail::BufferedPageAllocator::read(
             file_,
             target.data() + read_bytes,
             target.size() - read_bytes,
-            static_cast<off_t>(page.file_offset + read_bytes));
+            static_cast<off_t>(file_offset + read_bytes));
         if (result < 0) {
             if (errno == EINTR) continue;
             throw std::system_error(
@@ -401,7 +407,7 @@ void persisted_data_store_detail::BufferedPageAllocator::read(
         read_bytes += static_cast<std::size_t>(result);
     }
 #else
-    (void)page;
+    (void)file_offset;
 #endif
 }
 

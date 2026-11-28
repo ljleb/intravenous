@@ -39,9 +39,16 @@ test("the displayed playhead stays at the drop while the final transport request
     assert.equal(view.backgroundPlayhead.value, 49000n);
     assert.equal(view.dragPreview.value, null);
 
-    update(state({ running: false, foregroundRunning: false }), null, null);
+    update(state({ running: false, foregroundRunning: false, executionIndex: "49321" }), null, null);
+    assert.equal(view.foregroundPlayhead.value, 49321n);
     view.dragPosition.value = "50000";
     assert.equal(view.backgroundPlayhead.value, 50000n);
+    assert.equal(view.foregroundPlayhead.value, 49321n);
+    view.dragPosition.value = null;
+    update(state({ running: false, foregroundRunning: false, position: "50000", executionIndex: "49321" }), null, null);
+    assert.equal(view.backgroundPlayhead.value, 50000n);
+    assert.equal(view.foregroundPlayhead.value, 49321n);
+    update(state({ running: false, foregroundRunning: false, position: "50000", executionIndex: "50000" }), null, null);
     assert.equal(view.foregroundPlayhead.value, 50000n);
 });
 test("seek retains exact sample indices and quantizes seconds at the project rate", () => {

@@ -5,6 +5,7 @@ import Meta from 'gi://Meta';
 const modifier = Clutter.ModifierType;
 const buttonMasks = [modifier.BUTTON1_MASK, modifier.BUTTON3_MASK, modifier.BUTTON2_MASK,
     modifier.BUTTON4_MASK, modifier.BUTTON5_MASK];
+const barrierLimit = 32767;
 
 export function buttonHeld(button, state) {
     return !!(state & buttonMasks[button]);
@@ -30,8 +31,8 @@ export class PointerCapture {
 
     start(gesture, button, press, geometry) {
         if (this.active || global.stage.get_grab_actor()) return false;
-        const [x, y, state] = global.get_pointer();
-        if (!buttonHeld(button, state) || x < 0 || y < 0 || x > 32767 || y > 32767) return false;
+        const [{x, y}, state] = this.tracker.get_pointer();
+        if (!buttonHeld(button, state) || x < 0 || y < 0 || x > barrierLimit || y > barrierLimit) return false;
         const {buffer, surfaceScale} = geometry;
         const factorX = press.windowSizeDip.width / buffer.width * surfaceScale / press.devicePixelRatio;
         const factorY = press.windowSizeDip.height / buffer.height * surfaceScale / press.devicePixelRatio;
@@ -40,12 +41,17 @@ export class PointerCapture {
         const capture = {gesture, button, factorX, factorY, barriers: [], samples: [], flush: 0, watch: 0};
         this.active = capture;
         try {
-            // Opposing sticky barriers on each line hold the cursor even when
-            // successive relative motions approach the same point from different sides.
+            // Mutter tracks fractional positions, but its barriers take integers.
+            // Bracket the pointer so motion in every direction can hit a barrier.
+            // The first sticky hit then holds the pointer until release.
             const directions = Meta.BarrierDirection;
+            const left = Math.floor(x), right = Math.ceil(x);
+            const top = Math.floor(y), bottom = Math.ceil(y);
             for (const [x1, y1, x2, y2, direction] of [
-                [x, 0, x, 32767, directions.POSITIVE_X], [x, 0, x, 32767, directions.NEGATIVE_X],
-                [0, y, 32767, y, directions.POSITIVE_Y], [0, y, 32767, y, directions.NEGATIVE_Y],
+                [left, 0, left, barrierLimit, directions.POSITIVE_X],
+                [right, 0, right, barrierLimit, directions.NEGATIVE_X],
+                [0, top, barrierLimit, top, directions.POSITIVE_Y],
+                [0, bottom, barrierLimit, bottom, directions.NEGATIVE_Y],
             ]) {
                 capture.barriers.push(new Meta.Barrier({backend: this.backend, x1, y1, x2, y2,
                     directions: direction, flags: Meta.BarrierFlags.STICKY}));
@@ -67,7 +73,9 @@ export class PointerCapture {
             this.finish({kind: 'denied', reason: 'Mutter could not grab the pointer.'});
             return false;
         }
-        const startX = (x - originX) * factorX, startY = (y - originY) * factorY;
+        // Use the same rounding as the press coordinates when compensating
+        // for motion while the grab was pending.
+        const startX = (Math.round(x) - originX) * factorX, startY = (Math.round(y) - originY) * factorY;
         const samples = startX || startY ? [{kind: 'motion', x: startX, y: startY, modifiers: modifiers(state)}] : [];
         this.deliver(gesture, {granted: true, samples});
         return true;

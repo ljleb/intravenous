@@ -1,7 +1,7 @@
 import type { Point } from "./graphScope";
 
 type Host = { request: () => void | Promise<void>; exit: () => void; locked: () => boolean };
-type Session = { pointerId: number; origin: Point; pending: boolean; granted: boolean; mouse: boolean };
+type Session = { pointerId: number; origin: Point; pending: boolean; granted: boolean; browser: boolean };
 
 // The webview owns the DOM listeners; this owner keeps asynchronous lock
 // acquisition tied to one drag, including release before acquisition finishes.
@@ -16,16 +16,24 @@ export class KnobPointerLock<Delta = number> {
         private readonly finished: (pointerId: number, point: Point | null, lockOrigin: Point | null, cancellation?: string) => void,
         private readonly failed: (message: string) => void) {}
 
-    start(pointerId: number, origin: Point, mouse = true): void {
+    start(pointerId: number, origin: Point, useBrowserLock = true): void {
         if (this.session) return;
-        const session: Session = { pointerId, origin, pending: mouse, granted: false, mouse };
-        this.session = session;
-        if (!mouse) return;
+        this.session = { pointerId, origin, pending: false, granted: false, browser: false };
+        if (useBrowserLock) this.requestBrowserLock(pointerId);
+    }
+
+    // A denied compositor grab may leave the browser's pointer capture
+    // active. Request browser lock for that same press and drag.
+    requestBrowserLock(pointerId: number): void {
+        const session = this.session;
+        if (session?.pointerId !== pointerId || session.browser) return;
+        session.browser = true;
+        session.pending = true;
         if (this.host.locked()) { this.exit(); return; }
         this.request();
     }
     private request(): void {
-        if (this.requesting || this.exiting || !this.session?.mouse) return;
+        if (this.requesting || this.exiting || !this.session?.browser) return;
         const token = { session: this.session };
         this.requesting = token;
         try {
@@ -39,7 +47,7 @@ export class KnobPointerLock<Delta = number> {
     }
     retryAfterFocus(): void {
         const session = this.session;
-        if (!session?.mouse || session.granted || session.pending) return;
+        if (!session?.browser || session.granted || session.pending) return;
         session.pending = true;
         this.request();
     }
@@ -52,7 +60,7 @@ export class KnobPointerLock<Delta = number> {
             // A late grant belongs to the press that requested it, including
             // its physical cursor anchor. Never adopt it for a later press.
             if (requestedSession && requestedSession !== session) { this.exit(); return; }
-            if (!session?.mouse) { this.exit(); return; }
+            if (!session?.browser) { this.exit(); return; }
             session.pending = false; session.granted = true;
         } else if (this.exiting) {
             // Release and the next press can precede the browser's unlock

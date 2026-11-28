@@ -1571,7 +1571,12 @@ TEST_F(GraphJitRuntimeFixture, BackgroundWaveformReadsPublishedTickRecordingWith
             gate.held.wait(true, std::memory_order_acquire);
         gate.evaluate(call);
     };
-    GraphExecutor executor(resources);
+    // The second recording replaces a page while the previous version
+    // remains published. Both capture and the waveform must work with a
+    // mapping budget smaller than those two immutable versions need.
+    BufferedStorageLimits limits;
+    limits.max_mapping_runs = 1;
+    GraphExecutor executor(resources, {}, limits);
     struct ReleaseGate {
         EvaluationGate& gate;
         ~ReleaseGate() { gate.release(); }

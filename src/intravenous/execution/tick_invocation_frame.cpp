@@ -361,7 +361,8 @@ public:
                     source = GlobalIndex::from_bits(held->begin_index_bits);
                     published->for_each_sample_region(output, {source, 1},
                         [&](PersistedSampleRegion const& stored, GlobalIndexRange) {
-                            if (stored.layout == layout && stored.geometry == geometry) region = &stored;
+                            if (stored.layout == layout && stored.geometry == geometry && stored.storage_data())
+                                region = &stored;
                         });
                 }
                 copy(0, addresses.extent, region, source, true);
@@ -371,7 +372,7 @@ public:
             copy(0, addresses.extent);
             published->for_each_sample_region(output, addresses,
                 [&](PersistedSampleRegion const& stored, GlobalIndexRange part) {
-                    if (stored.layout != layout || stored.geometry != geometry) return;
+                    if (stored.layout != layout || stored.geometry != geometry || !stored.storage_data()) return;
                     auto const first = static_cast<std::size_t>(addresses.begin.forward_distance_to(part.begin));
                     copy(first, first + part.extent, &stored, part.begin);
                 });
@@ -729,6 +730,7 @@ public:
             if (output) {
                 published.for_each_sample_region(*output, requested,
                     [&](PersistedSampleRegion const& stored, GlobalIndexRange intersection) {
+                        if (!stored.storage_data()) return;
                         if (!materialized || !materialized->coverage.intersects(intersection)) {
                             copy(stored, selected_index, intersection);
                             return;

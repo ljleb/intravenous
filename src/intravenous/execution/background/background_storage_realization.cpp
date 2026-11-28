@@ -668,7 +668,8 @@ public:
         ContinuousValueStorageGeometry geometry,
         ChannelLayout layout,
         std::span<std::size_t const> channels,
-        std::size_t reuse_limit)
+        std::size_t reuse_limit,
+        bool positional_recording)
         : output_(std::move(output))
         , coverage_(&coverage)
         , geometry_(geometry)
@@ -695,7 +696,15 @@ public:
             // borrow the existing view while Tick's resident copy is prepared.
             PersistedSampleRegion selected_region{.output = region.output, .range = region.range,
                 .layout = region.layout, .geometry = region.geometry};
-            if (coverage.contains(region.range)) selected_region = region.contiguous_view();
+            if (positional_recording && !region.storage_data() && !region.windows) {
+                if (coverage.contains(region.range)) selected_region = region.selected_view(region.range);
+                else {
+                    std::vector<PersistedSampleRegion> windows;
+                    for (auto const part : IndexCoverage{region.range} & coverage)
+                        windows.push_back(region.selected_view(part));
+                    selected_region.set_prepared_windows(std::move(windows));
+                }
+            } else if (coverage.contains(region.range)) selected_region = region.contiguous_view();
             else {
                 std::vector<PersistedSampleRegion> windows;
                 auto const frame_bytes = checked_product(channel_count(layout), geometry.value_size_bytes);
@@ -1415,7 +1424,8 @@ BackgroundStorageRealization::BackgroundStorageRealization(
                         planned.continuous_geometry,
                         planned.sample_layout,
                         planned.sample_channels,
-                        reuse_limit);
+                        reuse_limit,
+                        planned.output_port && plan.ports[*planned.output_port].persisted_tick_output);
                 created->sample_read = created->persisted_sample->view();
             } else {
                 created->persisted_event =

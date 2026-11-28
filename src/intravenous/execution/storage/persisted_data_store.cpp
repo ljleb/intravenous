@@ -1461,52 +1461,20 @@ make_recording_regions(
     ContinuousValueStorageGeometry geometry,
     std::shared_ptr<BufferedPageAllocator> const& allocator,
     std::shared_ptr<BufferedPageRunNode const> const& runs,
-    std::shared_ptr<BufferedPageNode const> const& pages,
-    std::shared_ptr<std::vector<PersistedSampleRegion> const> const& previous = {})
+    std::shared_ptr<BufferedPageNode const> const& pages)
 {
     auto regions = std::make_shared<std::vector<PersistedSampleRegion>>();
     regions->reserve(coverage.size());
+    auto const frame_bytes = buffered_bytes_per_frame(layout, geometry);
     for (auto const range : coverage) {
-        PersistedSampleRegion logical{.output = output, .range = range, .layout = layout, .geometry = geometry};
-        auto const frame_bytes = buffered_bytes_per_frame(layout, geometry);
-        auto const page_size = allocator->page_size();
-        auto const preferred = std::min<std::size_t>(allocator->limits().max_contiguous_mapping_bytes, 1024 * 1024)
-            / page_size * page_size;
-        std::vector<PersistedSampleRegion> windows;
-        auto begin = range.begin;
-        auto remaining = range.extent;
-        while (remaining) {
-            auto const address = buffered_byte_address(begin, frame_bytes);
-            auto const offset = static_cast<std::size_t>(address % page_size);
-            auto const frames = preferred > offset ? (preferred - offset) / frame_bytes : 0;
-            if (!frames) throw std::length_error("buffered view limit cannot fit one aligned frame");
-            GlobalIndexRange part{begin, std::min<std::uint64_t>(remaining, frames)};
-            PersistedSampleRegion const* reusable = nullptr;
-            if (previous) for (auto const& old_region : *previous) {
-                auto const* window = old_region.prepared_window(part.begin);
-                if (!window || window->range != part || !window->buffered_backing) continue;
-                auto const bytes = checked_product(static_cast<std::size_t>(part.extent), frame_bytes);
-                auto const count = (offset + bytes + page_size - 1) / page_size;
-                if (same_buffered_runs(window->buffered_backing->runs.get(), runs,
-                    buffered_page_key(address, page_size), count, page_size)) reusable = window;
-                break;
-            }
-            windows.push_back(reusable ? *reusable
-                : map_buffered_region(output, part, layout, geometry, allocator, runs, pages, true));
-            begin = begin.advanced_by(part.extent);
-            remaining -= part.extent;
-        }
-        if (windows.size() == 1) logical = std::move(windows.front());
-        else {
-            logical.set_prepared_windows(std::move(windows));
-            logical.buffered_backing = std::make_shared<BufferedSampleBacking>(BufferedSampleBacking{
+        regions->push_back({
+            .output = output, .range = range, .layout = layout, .geometry = geometry,
+            .buffered_backing = std::make_shared<BufferedSampleBacking>(BufferedSampleBacking{
                 .allocator = allocator, .pages = pages, .runs = runs, .origin = range.begin,
-                .byte_begin = buffered_byte_address(range.begin, frame_bytes)});
-        }
-        regions->push_back(std::move(logical));
+                .byte_begin = buffered_byte_address(range.begin, frame_bytes)}),
+        });
     }
-    return std::shared_ptr<std::vector<PersistedSampleRegion> const>{
-        std::move(regions)};
+    return regions;
 }
 
 // Native byte intervals in a logical Region's stable page directory.
@@ -1569,6 +1537,23 @@ void read_buffered_bytes(BufferedSampleBacking const& backing, BufferedByteAddre
         auto const offset = static_cast<std::size_t>(address % page_size);
         auto const count = std::min(destination.size(), page_size - offset);
         std::memcpy(destination.data(), scratch.data() + offset, count);
+        destination = destination.subspan(count);
+        address += count;
+    }
+}
+
+void read_recording_bytes(BufferedSampleBacking const& backing, BufferedByteAddress address,
+    std::span<std::byte> destination)
+{
+    auto const page_size = backing.allocator->page_size();
+    while (!destination.empty()) {
+        auto const key = buffered_page_key(address, page_size);
+        auto const* run = find_buffered_page_run(backing.runs, key);
+        if (!run) throw std::logic_error("recorded samples have no backing run");
+        auto const page = static_cast<std::size_t>(buffered_page_number(key) - buffered_page_number(run->first));
+        auto const byte = page * page_size + static_cast<std::size_t>(address % page_size);
+        auto const count = std::min(destination.size(), run->page_count * page_size - byte);
+        backing.allocator->read_at(run->file_offset + byte, destination.first(count));
         destination = destination.subspan(count);
         address += count;
     }
@@ -2255,6 +2240,18 @@ PersistedSampleRegion PersistedSampleRegion::selected_view(GlobalIndexRange sele
         result.set_prepared_windows(std::move(prepared));
         return result;
     }
+    if (!storage_data() && buffered_backing) {
+        auto const frame_bytes = buffered_bytes_per_frame(layout, geometry);
+        auto const bytes = checked_product(checked_frame_count(selected), frame_bytes);
+        if (bytes > buffered_backing->allocator->limits().max_contiguous_mapping_bytes)
+            throw std::length_error("selected recording window exceeds the contiguous view byte limit");
+        PersistedSampleRegion result{.output = output, .range = selected, .layout = layout, .geometry = geometry,
+            .continuous_values = PersistedContinuousStorage{bytes, geometry.element_alignment}};
+        auto const address = buffered_backing->byte_begin
+            + static_cast<BufferedByteAddress>(range.begin.forward_distance_to(selected.begin)) * frame_bytes;
+        read_recording_bytes(*buffered_backing, address, {result.storage_data(), bytes});
+        return result;
+    }
     if (selected == range) return *this;
     return slice(*this, selected);
 }
@@ -2270,7 +2267,7 @@ IndexCoverage PersistedSampleRegion::materialized_coverage() const
 PersistedSampleRegion const* PersistedSampleRegion::prepared_window(GlobalIndex index) const noexcept
 {
     if (!range.contains(index)) return nullptr;
-    if (!windows) return this;
+    if (!windows) return storage_data() ? this : nullptr;
     for (auto const& window : *windows)
         if (auto const* prepared = window.prepared_window(index)) return prepared;
     return nullptr;
@@ -2299,7 +2296,7 @@ std::size_t PersistedSampleRegion::storage_size_bytes() const noexcept
 
 Sample PersistedSampleRegion::at(
     GlobalIndex index,
-    std::size_t channel) const noexcept
+    std::size_t channel) const
 {
     if (windows) {
         auto const* window = prepared_window(index);
@@ -2325,7 +2322,14 @@ Sample PersistedSampleRegion::at(
     }
     if (offset >= frames * channels) return {};
     auto const* samples = reinterpret_cast<Sample const*>(storage_data());
-    return samples ? samples[offset] : Sample{};
+    if (samples) return samples[offset];
+    Sample value{};
+    if (buffered_backing) {
+        read_recording_bytes(*buffered_backing,
+            buffered_backing->byte_begin + static_cast<BufferedByteAddress>(offset) * sizeof(Sample),
+            std::as_writable_bytes(std::span{&value, 1}));
+    }
+    return value;
 }
 
 PortKind persisted_output_kind(PersistedOutputId const& output) noexcept
@@ -2419,11 +2423,12 @@ PersistedDataStore::Snapshot::find_sample_region(
         auto const found = std::ranges::find_if(
             *selected->logical_regions,
             [&](PersistedSampleRegion const& region) {
-                return region.prepared_window(index) != nullptr;
+                return (!region.windows && region.buffered_backing)
+                    ? region.range.contains(index) : region.prepared_window(index) != nullptr;
             });
         return found == selected->logical_regions->end()
             ? nullptr
-            : found->prepared_window(index);
+            : !found->windows && found->buffered_backing ? &*found : found->prepared_window(index);
     }
     return find_record(selected->regions, index);
 }
@@ -2475,7 +2480,7 @@ void PersistedDataStore::Snapshot::for_each_sample_region(
     if (!selected || !selected->logical_regions) return;
     if (selected->positional_recording) {
         // Recording ranges are disjoint in signed order, and each range's
-        // mapped windows partition it in the same order.
+        // prepared windows partition it in the same order when present.
         auto visit_intersections = [](auto const& regions, GlobalIndexRange requested, auto&& visit) {
             auto current = std::ranges::upper_bound(
                 regions, requested.begin, SignedGlobalIndexOrder{},
@@ -2918,7 +2923,8 @@ void PersistedDataStore::Snapshot::retain_payload(
         -> std::shared_ptr<SampleOutputState const> {
         if (preserve_recordings && source->positional_recording) return source;
         auto const selected = requested(source->output) & source->coverage;
-        if (selected == source->coverage) return source;
+        bool const prepare_recording = source->positional_recording && source->buffered_pages;
+        if (selected == source->coverage && !prepare_recording) return source;
         auto result = std::make_shared<SampleOutputState>(*source);
         result->logical_coverage = source->logical_coverage.value_or(source->coverage);
         result->coverage = selected;
@@ -2934,7 +2940,8 @@ void PersistedDataStore::Snapshot::retain_payload(
             std::vector<PersistedSampleRegion> windows;
             auto append = [&](PersistedSampleRegion const& window) {
                 for (auto part : selected & IndexCoverage{window.range}) {
-                    windows.push_back(part == window.range ? window : window.selected_view(part));
+                    windows.push_back(part == window.range && window.storage_data() ? window : window.selected_view(part));
+                    if (source->positional_recording) continue;
                     ++result->physical_region_count;
                     part.for_each_signed_order_segment([&](GlobalIndexRange segment) {
                         result->regions = put_record(result->regions,
@@ -2944,9 +2951,11 @@ void PersistedDataStore::Snapshot::retain_payload(
                 }
             };
             if (region.windows) for (auto const& window : *region.windows) append(window);
-            else if (region.storage_data()) append(region);
-            retained.set_prepared_windows(std::move(windows));
-            if (region.buffered_backing) {
+            else if (region.storage_data() || prepare_recording) append(region);
+            if (prepare_recording && windows.size() == 1 && windows.front().range == retained.range)
+                retained = std::move(windows.front());
+            else retained.set_prepared_windows(std::move(windows));
+            if (region.buffered_backing && !prepare_recording) {
                 auto backing = std::make_shared<BufferedSampleBacking>(*region.buffered_backing);
                 prune_tock_pages(*backing, region.layout, region.geometry,
                     region.materialized_coverage(), selected & IndexCoverage{region.range});
@@ -2985,6 +2994,24 @@ void PersistedDataStore::ReaderPin::retain_payload(
 {
     detach();
     owned_snapshot_->retain_payload(selected, preserve_recordings);
+}
+
+std::shared_ptr<void const> PersistedDataStore::Snapshot::prepare_recording_residency(
+    PersistedDataStore& store) const
+{
+    std::vector<BufferedResidentRange> ranges;
+    visit_outputs(sample_outputs_.get(), [&](auto const& output) {
+        if (!output.positional_recording || !output.logical_regions) return;
+        for (auto const& logical : *output.logical_regions) {
+            auto append = [&](PersistedSampleRegion const& region) {
+                if (auto const* storage = region.storage_data())
+                    ranges.push_back({storage, region.storage_size_bytes()});
+            };
+            if (logical.windows) for (auto const& window : *logical.windows) append(window);
+            else append(logical);
+        }
+    });
+    return ranges.empty() ? nullptr : store.prepare_resident(ranges);
 }
 
 void PersistedDataStore::ReaderPin::detach()
@@ -3289,8 +3316,7 @@ void PersistedDataStore::Candidate::overwrite(PersistedSampleRegion record)
         record.geometry,
         allocator,
         runs,
-        pages,
-        current ? current->logical_regions : nullptr);
+        pages);
     auto region_views = make_sample_region_views(logical_const);
 
     auto const previous_count = current ? current->region_count : 0;
@@ -3660,8 +3686,7 @@ void PersistedDataStore::Candidate::erase_sample(
             current->geometry,
             current->recording_allocator,
             runs,
-            pages,
-            current->logical_regions);
+            pages);
         auto region_views = make_sample_region_views(logical);
         auto const logical_count = logical->size();
         successor_->sample_region_count_ =

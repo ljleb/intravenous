@@ -2056,7 +2056,7 @@ class BackgroundEvaluationTransaction::Impl {
             }
             auto selected = std::make_unique<PersistedDataStore::Snapshot>(
                 candidate ? candidate->working_snapshot() : base);
-            selected->retain_payload(prepared_payload_);
+            selected->retain_payload(prepared_payload_, true);
             auto result = propagation_->commit(*coverage_, std::move(*prepared_));
             prepared_.reset();
             return BackgroundEvaluationResult{

@@ -190,9 +190,10 @@ struct PersistedSampleRegion {
     [[nodiscard]] std::byte const* storage_data() const noexcept;
     [[nodiscard]] std::size_t storage_size_bytes() const noexcept;
 
+    // Cold point read for a Region with backing but no prepared payload.
     [[nodiscard]] Sample at(
         GlobalIndex index,
-        std::size_t channel) const noexcept;
+        std::size_t channel) const;
 };
 
 // One immutable event checkpoint. range is authoritative even when events is
@@ -291,6 +292,7 @@ public:
         // playback uses false and owns only the selected readable windows.
         void retain_payload(std::span<PersistedPayloadSelection const> selected,
             bool preserve_recordings = false);
+        [[nodiscard]] std::shared_ptr<void const> prepare_recording_residency(PersistedDataStore&) const;
         // Preallocated empty initial playback roots use only the version. No
         // payload or directory ownership is acquired on the audio thread.
         void copy_identity_from(Snapshot const& source) noexcept;
@@ -332,8 +334,9 @@ public:
             void* visitor_data,
             VisitSampleRegion visitor) const;
 
-        // Authoritative logical Region order. Unlike the range-tree point
-        // lookup, these spans preserve overlap and exact duplicates.
+        // Authoritative logical Region order, including overlaps and duplicates.
+        // Canonical recording Regions own backing pages. A raw data view
+        // requires a selected payload or an explicit contiguous read.
         [[nodiscard]] std::span<PersistedSampleRegion const> sample_regions(
             PersistedOutputHandle output,
             ChannelLayout layout) const noexcept;
