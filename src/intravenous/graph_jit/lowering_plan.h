@@ -291,7 +291,7 @@ struct LoweringPlan {
 };
 
 std::expected<LoweringPlan, std::string> build_lowering_plan(
-    LoweringInput const& input);
+    LoweringInput const& input, ResolvedPortRealization port_realization);
 
 // Splits each multi-step ready group that can no longer be emitted as one
 // native batch into singleton groups in the same order. A caller that adds

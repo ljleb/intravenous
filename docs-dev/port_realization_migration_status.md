@@ -62,6 +62,14 @@ one. Explicitly anchored components retain their authored absolute scale.
   connections and bundle boundaries, and rejects ambiguous dimensions, inconsistent
   pace cycles, non-power-of-two authored factors, and absolute exponents outside the
   Q64.64 range.
+- The type solver now fixes the set of direct matches before applying any wire
+  equalities. If those matches conflict, the diagnostic lists the connected
+  ports involved. `ResolvedGraphPorts` records the destination-permitted
+  conversions after the endpoint types are known. GraphJit adds replayable Tick
+  conversion nodes before it plans storage and execution. The first conversion
+  is `Sample` to `FractionalGlobalIndex` on Sequential inputs that opt in with
+  `accept_sample_positions`. The resampler's public Position inputs and its leaf
+  Position input use that option. See the [accepted wire rules](./random_access_port_data_direction.md#implicit-conversions-on-wires).
 - Static `SequentialInputConfig::history` and `TickOutputConfig::history/latency` have
   been removed. Production nodes with nonzero timing now author those facts through
   `constrain_ports()`.

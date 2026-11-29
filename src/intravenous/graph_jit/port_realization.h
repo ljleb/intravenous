@@ -50,6 +50,12 @@ struct ResolvedEventPortRealization {
         ResolvedEventPortRealization const&) const = default;
 };
 
+struct ResolvedContinuousWireConversion {
+    std::size_t connection_index;
+    ContinuousValueTypeId source;
+    ContinuousValueTypeId target;
+};
+
 class ResolvedPortRealization {
     struct Bundle {
         std::vector<ResolvedContinuousPortRealization> inputs {};
@@ -95,6 +101,14 @@ public:
 
     [[nodiscard]] PortPace execution_rate(NodeBundleHandle bundle) const;
 };
+
+struct ResolvedGraphPorts {
+    ResolvedPortRealization ports;
+    std::vector<ResolvedContinuousWireConversion> wire_conversions;
+};
+
+[[nodiscard]] std::expected<ResolvedGraphPorts, std::string>
+resolve_graph_ports(ConfiguredGraph const& graph, std::size_t kernel_block_size);
 
 // Omit the kernel block size when only port geometry is needed. Automatic
 // preparation timing is resolved only for a selected execution schedule.

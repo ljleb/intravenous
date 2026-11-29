@@ -613,8 +613,29 @@ struct FractionalGlobalIndexContinuousValueExtension {
         });
     }
 
+    [[nodiscard]] static FractionalGlobalIndex convert_wire_value(
+        std::type_identity<Sample>, Sample value) noexcept
+    {
+        auto const samples = static_cast<double>(value.value);
+        if (!std::isfinite(samples)) return {};
+
+        constexpr auto period = 0x1p64;
+        auto magnitude = std::abs(samples);
+        if (magnitude >= period) magnitude = std::fmod(magnitude, period);
+        auto const whole = static_cast<std::uint64_t>(magnitude);
+        auto const fraction = magnitude - static_cast<double>(whole);
+        FractionalGlobalExtent const distance{
+            .whole = whole,
+            .fraction = static_cast<std::uint64_t>(fraction * period),
+        };
+        return samples < 0
+            ? FractionalGlobalIndex{}.retreated_by(distance)
+            : FractionalGlobalIndex{}.advanced_by(distance);
+    }
+
     struct BoundaryInputOptions {
         FractionalGlobalIndex default_value {};
+        bool accept_sample_positions = false;
 
         constexpr bool operator==(BoundaryInputOptions const&) const = default;
     };
@@ -623,6 +644,7 @@ struct FractionalGlobalIndexContinuousValueExtension {
         FractionalGlobalIndex default_value {};
         FractionalGlobalIndex neutral_value {};
         combine_values_type combine_values = &add;
+        bool accept_sample_positions = false;
 
         constexpr bool operator==(SequentialInputOptions const&) const = default;
     };
@@ -631,12 +653,16 @@ struct FractionalGlobalIndexContinuousValueExtension {
     boundary_input_sequential_options(
         BoundaryInputOptions const& options) noexcept
     {
-        return {.default_value = options.default_value};
+        return {
+            .default_value = options.default_value,
+            .accept_sample_positions = options.accept_sample_positions,
+        };
     }
 
     struct SequentialInputMetadata {
         FractionalGlobalIndex default_value {};
         FractionalGlobalIndex neutral_value {};
+        bool accept_sample_positions = false;
 
         constexpr bool operator==(SequentialInputMetadata const&) const = default;
 
@@ -647,6 +673,7 @@ struct FractionalGlobalIndexContinuousValueExtension {
             writer.pod(default_value.fraction());
             writer.pod(neutral_value.whole().bits());
             writer.pod(neutral_value.fraction());
+            writer.pod(static_cast<std::uint8_t>(accept_sample_positions));
         }
 
         template<class Reader>
@@ -662,9 +689,16 @@ struct FractionalGlobalIndexContinuousValueExtension {
                     GlobalIndex::from_bits(default_whole), default_fraction),
                 .neutral_value = FractionalGlobalIndex::from_parts(
                     GlobalIndex::from_bits(neutral_whole), neutral_fraction),
+                .accept_sample_positions = reader.template pod<std::uint8_t>() != 0,
             };
         }
     };
+
+    [[nodiscard]] static constexpr bool allows_wire_conversion(
+        std::type_identity<Sample>, SequentialInputMetadata const& input) noexcept
+    {
+        return input.accept_sample_positions;
+    }
 
     struct IntrospectionMetadata {
         std::optional<FractionalGlobalIndex> default_value {};
@@ -737,6 +771,7 @@ struct FractionalGlobalIndexContinuousValueExtension {
         return {
             .default_value = options.default_value,
             .neutral_value = options.neutral_value,
+            .accept_sample_positions = options.accept_sample_positions,
         };
     }
 
@@ -1431,6 +1466,46 @@ concept RegisteredContinuousValue = requires {
 template<RegisteredContinuousValue T>
 inline constexpr ContinuousValueTypeId continuous_value_type_id_v =
     ContinuousValueType<std::remove_cvref_t<T>>::id;
+
+namespace continuous_value_details {
+
+template<class Function>
+constexpr bool visit_type(ContinuousValueTypeId type, Function&& visit)
+{
+    switch (type) {
+#define IV_VISIT_VALUE_TYPE(key, extension) \
+    case ContinuousValueTypeId::key: return visit.template operator()<extension::value_type>();
+    IV_CONTINUOUS_VALUE_TYPES(IV_VISIT_VALUE_TYPE)
+#undef IV_VISIT_VALUE_TYPE
+    case ContinuousValueTypeId::count: break;
+    }
+    return false;
+}
+
+template<class Source, class Target>
+concept WireConvertible = requires(Source value,
+    typename ContinuousValueType<Target>::SequentialInputMetadata const& input) {
+    { ContinuousValueType<Target>::convert_wire_value(std::type_identity<Source>{}, value) }
+        -> std::same_as<Target>;
+    { ContinuousValueType<Target>::allows_wire_conversion(std::type_identity<Source>{}, input) }
+        -> std::same_as<bool>;
+};
+
+} // namespace continuous_value_details
+
+template<class Function>
+constexpr bool visit_continuous_wire_conversion(
+    ContinuousValueTypeId source, ContinuousValueTypeId target, Function&& visit)
+{
+    using continuous_value_details::visit_type;
+    return visit_type(source, [&]<class Source> {
+        return visit_type(target, [&]<class Target> {
+            if constexpr (continuous_value_details::WireConvertible<Source, Target>)
+                return visit.template operator()<Source, Target>();
+            return false;
+        });
+    });
+}
 
 // Reflection erases a leaf node's heterogeneous declaration only after the
 // declaration has been statically checked. These variants are generated from

@@ -2816,6 +2816,7 @@ std::expected<LoweringOutput, std::string> emit_lowering_plan(
 
 std::expected<LoweringOutput, std::string> lower_configured_graph_to_llvm(
     LoweringInput& input,
+    ResolvedPortRealization port_realization,
     llvm::Module& output_module)
 {
     if (output_module.getNamedValue(root_background_forward_symbol)
@@ -2837,7 +2838,7 @@ std::expected<LoweringOutput, std::string> lower_configured_graph_to_llvm(
             std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count());
     };
     auto const plan_begin = Clock::now();
-    auto plan = detail::build_lowering_plan(input);
+    auto plan = detail::build_lowering_plan(input, std::move(port_realization));
     if (!plan) return std::unexpected(std::move(plan.error()));
 
     // Executor-side manual-control metadata is read before the realtime root

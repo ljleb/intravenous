@@ -172,7 +172,7 @@ std::expected<GraphAnalysis, std::string> analyze_graph(
         auto const has_tick = !implementation->tick_block.empty();
         auto const has_tock = !implementation->tock_coverage.empty();
         auto const intrinsic = implementation->resolved_module_input.has_value()
-            || implementation->observation_slot.has_value() || implementation->native_background_node;
+            || implementation->observation_slot.has_value() || implementation->native_intrinsic;
         if ((!intrinsic && !implementation->package) || has_tick == has_tock
             || !implementation->declare_node || (!intrinsic && !implementation->node_data)) {
             return std::unexpected(
@@ -2366,12 +2366,12 @@ std::expected<PackageImportPlan, std::string> plan_package_imports(
     for (std::size_t i = 0; i < analysis.primitives.size(); ++i) {
         auto const& primitive = analysis.primitives[i];
         auto const& implementation = *primitive.implementation;
-        if (implementation.resolved_module_input || implementation.observation_slot || implementation.native_background_node) {
+        if (implementation.resolved_module_input || implementation.observation_slot || implementation.native_intrinsic) {
             auto add = [&](std::string const& symbol, CallbackImportAbi abi) {
                 if (symbol.empty()) return;
                 if (!std::ranges::any_of(plan.compiler_callbacks,
                         [&](auto const& callback) { return callback.symbol == symbol; }))
-                    plan.compiler_callbacks.push_back({symbol, "module input resolution", abi});
+                    plan.compiler_callbacks.push_back({symbol, "compiler intrinsic", abi});
             };
             add(implementation.tick_block, CallbackImportAbi::block);
             add(implementation.tick_block_batch, CallbackImportAbi::batch);
@@ -3738,7 +3738,7 @@ std::expected<void, std::string> bind_event_capture_capacities(
 } // namespace
 
 std::expected<LoweringPlan, std::string> build_lowering_plan(
-    LoweringInput const& input)
+    LoweringInput const& input, ResolvedPortRealization port_realization)
 {
     auto analysis = analyze_graph(input);
     if (!analysis) return std::unexpected(std::move(analysis.error()));
@@ -3753,11 +3753,6 @@ std::expected<LoweringPlan, std::string> build_lowering_plan(
             return std::unexpected(
                 "GraphJit root graph must not declare boundary ports; system I/O and inter-module communication belong in concrete node types");
         }
-    }
-
-    auto port_realization = resolve_port_realization(input.graph, input.specialization.block_size);
-    if (!port_realization) {
-        return std::unexpected(std::move(port_realization.error()));
     }
 
     std::vector<std::optional<Sample>> static_sample_values(
@@ -3793,7 +3788,7 @@ std::expected<LoweringPlan, std::string> build_lowering_plan(
         NodeBundlePortId const output_port{bundle, PortKind::sample, 0};
         auto const output = input.graph.node_bundles.resolve_sample_output(
             output_port).config;
-        auto const& resolved = port_realization->output(bundle, 0);
+        auto const& resolved = port_realization.output(bundle, 0);
         if (!is_sequential_output(output) || is_buffered(output)
             || resolved.value_type != ContinuousValueTypeId::sample
             || resolved.size.has_value()) {
@@ -3836,29 +3831,29 @@ std::expected<LoweringPlan, std::string> build_lowering_plan(
                 != right_configured.event_input_count()
             || left_configured.event_output_count()
                 != right_configured.event_output_count()
-            || port_realization->execution_rate(left_bundle)
-                != port_realization->execution_rate(right_bundle)) {
+            || port_realization.execution_rate(left_bundle)
+                != port_realization.execution_rate(right_bundle)) {
             return false;
         }
         for (std::size_t port = 0;
              port < left_configured.sample_input_count(); ++port) {
-            if (port_realization->input(left_bundle, port)
-                != port_realization->input(right_bundle, port)) return false;
+            if (port_realization.input(left_bundle, port)
+                != port_realization.input(right_bundle, port)) return false;
         }
         for (std::size_t port = 0;
              port < left_configured.sample_output_count(); ++port) {
-            if (port_realization->output(left_bundle, port)
-                != port_realization->output(right_bundle, port)) return false;
+            if (port_realization.output(left_bundle, port)
+                != port_realization.output(right_bundle, port)) return false;
         }
         for (std::size_t port = 0;
              port < left_configured.event_input_count(); ++port) {
-            if (port_realization->event_input(left_bundle, port)
-                != port_realization->event_input(right_bundle, port)) return false;
+            if (port_realization.event_input(left_bundle, port)
+                != port_realization.event_input(right_bundle, port)) return false;
         }
         for (std::size_t port = 0;
              port < left_configured.event_output_count(); ++port) {
-            if (port_realization->event_output(left_bundle, port)
-                != port_realization->event_output(right_bundle, port)) return false;
+            if (port_realization.event_output(left_bundle, port)
+                != port_realization.event_output(right_bundle, port)) return false;
         }
         return true;
     };
@@ -3903,7 +3898,7 @@ std::expected<LoweringPlan, std::string> build_lowering_plan(
             auto const config = input.graph.node_bundles.resolve_sample_input(
                 {bundle, PortKind::sample, port}).config;
             if (is_sequential(config)
-                && !accept_pace(port_realization->input(bundle, port).absolute_pace)) {
+                && !accept_pace(port_realization.input(bundle, port).absolute_pace)) {
                 return std::unexpected(
                     "pointwise tick() node resolves incompatible continuous-port paces");
             }
@@ -3913,7 +3908,7 @@ std::expected<LoweringPlan, std::string> build_lowering_plan(
             auto const config = input.graph.node_bundles.resolve_sample_output(
                 {bundle, PortKind::sample, port}).config;
             if (is_sequential_output(config)
-                && !accept_pace(port_realization->output(bundle, port).absolute_pace)) {
+                && !accept_pace(port_realization.output(bundle, port).absolute_pace)) {
                 return std::unexpected(
                     "pointwise tick() node resolves incompatible continuous-port paces");
             }
@@ -3941,14 +3936,14 @@ std::expected<LoweringPlan, std::string> build_lowering_plan(
         if (intrinsically_replayable[bundle]) {
             for (std::size_t port = 0;
                  port < configured.sample_output_count(); ++port) {
-                auto const& output = port_realization->output(bundle, port);
+                auto const& output = port_realization.output(bundle, port);
                 if (output.history != 0)
                     return std::unexpected(
                         "intrinsically replayable node resolves nonzero Tick output history");
             }
             for (std::size_t port = 0;
                  port < configured.event_output_count(); ++port) {
-                auto const& output = port_realization->event_output(bundle, port);
+                auto const& output = port_realization.event_output(bundle, port);
                 if (output.history != 0)
                     return std::unexpected(
                         "intrinsically replayable node resolves nonzero Tick event-output history");
@@ -3966,7 +3961,7 @@ std::expected<LoweringPlan, std::string> build_lowering_plan(
     // to the realtime batch classes requires a new connection analysis.
     auto const& configured_cost_model = input.realtime_storage_cost_model;
     auto topology = ConnectionTopology::build(
-        input.graph, *port_realization, input.specialization.block_size,
+        input.graph, port_realization, input.specialization.block_size,
         callback_batch_classes, input.configured_bundles, input.bundle_migration_identities,
         input.feedback_connections);
     if (!topology) return std::unexpected(std::move(topology.error()));
@@ -3999,7 +3994,7 @@ std::expected<LoweringPlan, std::string> build_lowering_plan(
                 input.specialization.block_size,
                 *analysis,
                 storage_connections,
-                *port_realization,
+                port_realization,
                 cost_model,
                 static_sample_values);
             if (!sample_ports) {
@@ -4007,7 +4002,7 @@ std::expected<LoweringPlan, std::string> build_lowering_plan(
             }
             auto event_ports = plan_event_ports(
                 input.graph, input.specialization.block_size, *analysis,
-                *connections, *port_realization, cost_model);
+                *connections, port_realization, cost_model);
             if (!event_ports) {
                 return std::unexpected(std::move(event_ports.error()));
             }
@@ -4131,7 +4126,7 @@ std::expected<LoweringPlan, std::string> build_lowering_plan(
             input,
             *analysis,
             *connections,
-            *port_realization,
+            port_realization,
             realtime_ports->sample_ports,
             realtime_ports->event_ports);
         if (!declarations) return std::unexpected(std::move(declarations.error()));
@@ -4295,7 +4290,7 @@ std::expected<LoweringPlan, std::string> build_lowering_plan(
         }
 
         return LoweringPlan{
-            .port_realization = std::move(*port_realization),
+            .port_realization = std::move(port_realization),
             .connections = std::move(*connections),
             .declarations = std::move(*declarations),
             .imports = std::move(*imports),

@@ -105,6 +105,27 @@ test("adding a lane uses its selected anchor or appends if no anchor remains", (
     assert.deepEqual(insertLanes(lanes, [{ key: "new", after: "deleted" }]), ["a", "b", "c", "new"]);
 });
 
+test("nesting under a leaf only shows Module Ports for an expanded module", () => {
+    const node = (instanceId: string, isModule: boolean): GraphScopeNode => ({
+        address: { instanceId }, instance: { instanceId, definitionId: "test.node", realized: true },
+        loadState: "ready", hasChildren: isModule, isModule,
+        sampleInputs: [{ name: "in", index: 0 }], sampleOutputs: [], eventInputs: [], eventOutputs: [],
+    });
+    const leaf = node("leaf", false);
+    const module = node("module", true);
+    const leafKey = addressKey(leaf.address);
+    const moduleKey = addressKey(module.address);
+    const scope: GraphScope = { generation: 1, editable: true, nodes: [leaf, module], connections: [],
+        childScopes: [{ subject: leaf.address, nodes: [], hasBoundary: true },
+            { subject: module.address, nodes: [], hasBoundary: true }] };
+    const parents = { [moduleKey]: leafKey };
+    const expanded = expandedGraphLanes(scope, [], new Set([leafKey, moduleKey]), parents);
+    assert.deepEqual(expanded.map(({ rowKey, depth, showModuleBoundary }) => [rowKey, depth, showModuleBoundary]),
+        [[leafKey, 0, false], [moduleKey, 1, true]]);
+    assert.equal(expanded[0].hasProjectChildren, true);
+    assert.equal(expandedGraphLanes(scope, [], new Set([leafKey]), parents)[1].showModuleBoundary, false);
+});
+
 test("Shift+Up and Shift+Down move a project lane across source-owned siblings", () => {
     const node = (address: NodeAddress): GraphScopeNode => ({
         address, instance: { instanceId: address.instanceId, definitionId: "test", realized: true },

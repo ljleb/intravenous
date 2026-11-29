@@ -12,6 +12,7 @@
 #include <intravenous/graph_jit/realtime_root.h>
 #include <intravenous/graph_jit/region_specialization.h>
 #include <intravenous/graph_jit/region_specialization_emit.h>
+#include <intravenous/graph_jit/wire_conversion.h>
 #include <intravenous/orc_perf_support.h>
 #include <intravenous/ports.h>
 #include <intravenous/packages/package_pipeline_types.h>
@@ -2362,7 +2363,7 @@ public:
                 .propagate_reverse_coverage_batch = &reverse_output_gain_batch,
             };
             implementations.push_back(graph_jit::NodeImplementation{
-                .node_bundle = stage.bundle, .native_background_node = true,
+                .node_bundle = stage.bundle, .native_intrinsic = true,
                 .identity = {.node_type_id = std::string(resolved_graph.node_bundles.bundle(stage.bundle).type_identity())},
                 .configuration_identity = graph_jit::CompilerSampleConfiguration{stage.configuration->gain},
                 .replay_mode = TickReplayMode::disabled,
@@ -2388,7 +2389,7 @@ public:
                 .propagate_reverse_coverage_batch = &reverse_coverage_manual_batch,
             };
             implementations.push_back(graph_jit::NodeImplementation{
-                .node_bundle = stage.bundle, .native_background_node = true,
+                .node_bundle = stage.bundle, .native_intrinsic = true,
                 .identity = {.node_type_id = coverage_manual_node_type},
                 .configuration_identity = graph_jit::CompilerSampleConfiguration{*stage.value},
                 .node_data = stage.value.get(),
@@ -2455,6 +2456,42 @@ public:
                 .host_initialize_sequential_input = operations.initialize_sequential_input,
             });
         }
+        auto resolved_ports = graph_jit::resolve_graph_ports(resolved_graph, specialization_.block_size);
+        if (!resolved_ports) {
+            result.diagnostics.push_back(diagnostic(GraphJitDiagnosticStage::lowering, resolved_ports.error()));
+            return result;
+        }
+        auto const wire_conversions = graph_jit::detail::expand_wire_conversions(
+            resolved_graph, *resolved_ports);
+        for (auto const& stage : wire_conversions) {
+            auto const& operations = stage.operations;
+            implementations.push_back(graph_jit::NodeImplementation{
+                .node_bundle = stage.bundle,
+                .native_intrinsic = true,
+                .identity = {.node_type_id = std::string(resolved_graph.node_bundles.bundle(stage.bundle).type_identity())},
+                .code_key = stage.code_key,
+                .configuration_identity = stage.storage,
+                .replay_mode = TickReplayMode::enabled,
+                .pointwise_tick = true,
+                .node_data = stage.storage.get(),
+                .declare_node = operations.declare_node,
+                .tick_block = imported.callback(operations.tick_block),
+                .tick_block_batch = imported.callback(operations.tick_block_batch),
+                .skip_block = imported.callback(operations.skip_block),
+                .skip_block_batch = imported.callback(operations.skip_block_batch),
+                .initialize_sequential_input = imported.callback(operations.initialize_sequential_input),
+                .combine_sequential_input_values = imported.callback(operations.combine_sequential_input_values),
+                .native_operations = operations,
+                .host_initialize_sequential_input = operations.initialize_sequential_input,
+            });
+        }
+        if (!wire_conversions.empty()) {
+            resolved_ports = graph_jit::resolve_graph_ports(resolved_graph, specialization_.block_size);
+            if (!resolved_ports) {
+                result.diagnostics.push_back(diagnostic(GraphJitDiagnosticStage::lowering, resolved_ports.error()));
+                return result;
+            }
+        }
         std::optional<graph_jit::ObservationLayoutReuseInput> observation_layout_reuse;
         if (transition && transition->active_predecessor && transition->active_observation_predecessor_code) {
             observation_layout_reuse.emplace(graph_jit::ObservationLayoutReuseInput{
@@ -2467,22 +2504,62 @@ public:
             });
         }
         std::optional<graph_jit::BundleMigrationIdentities> lowering_identities;
-        for (auto const& stage : output_gains.stages) {
-            if (stage.route_identity.empty() || stage.source.node_bundle_handle >= identities->size()) continue;
-            auto const& owner = (*identities)[stage.source.node_bundle_handle];
-            if (!owner) continue;
+        auto set_lowering_identity = [&](NodeBundleHandle bundle, graph_jit::StableConcreteNodeId identity) {
             if (!lowering_identities) {
                 lowering_identities.emplace(*identities);
                 lowering_identities->resize(resolved_graph.node_bundles.size());
             }
+            (*lowering_identities)[bundle] = std::move(identity);
+        };
+        for (auto const& stage : output_gains.stages) {
+            if (stage.route_identity.empty() || stage.source.node_bundle_handle >= identities->size()) continue;
+            auto const& owner = (*identities)[stage.source.node_bundle_handle];
+            if (!owner) continue;
             auto const name = resolved_graph.node_bundles.resolve_sample_output(stage.source).config.name;
             auto const port = graph_jit::detail::port_migration_index(
                 resolved_graph, stage.source, graph_jit::PortDirection::output, name);
             auto const& bundle = resolved_graph.node_bundles.bundle(stage.bundle);
-            (*lowering_identities)[stage.bundle] = graph_jit::StableConcreteNodeId{
+            set_lowering_identity(stage.bundle, {
                 .graph = std::string(bundle.type_identity()) + ':' + graph_jit::migration_identity_fields(*owner),
                 .symbolic_node = graph_jit::migration_port_identity_fields(name, port) + ':' + stage.route_identity,
+            });
+        }
+        auto const authored_wires = request.graph->connections.configured_sample_connections();
+        std::map<std::string, std::size_t> wire_identity_counts;
+        for (auto const& stage : wire_conversions) {
+            if (stage.connection_index >= authored_wires.size()) continue;
+            auto const& wire = authored_wires[stage.connection_index];
+            std::string route;
+            auto append_port = [&](auto channel, graph_jit::PortDirection direction) {
+                if (channel.bundle >= identities->size() || !(*identities)[channel.bundle]) return false;
+                NodeBundlePortId const port{channel.bundle, PortKind::sample, channel.port};
+                auto const name = direction == graph_jit::PortDirection::input
+                    ? request.graph->node_bundles.resolve_sample_input(port).config.name
+                    : request.graph->node_bundles.resolve_sample_output(port).config.name;
+                auto const part = graph_jit::migration_identity_fields(*(*identities)[channel.bundle])
+                    + graph_jit::migration_port_identity_fields(name,
+                        graph_jit::detail::port_migration_index(*request.graph, port, direction, name))
+                    + ':' + std::to_string(channel.channel);
+                route += std::to_string(part.size()) + ':' + part;
+                return true;
             };
+            auto const width = channel_count(wire.source_type);
+            auto const sources = std::span{wire.source_channels}.subspan(stage.source_group * width, width);
+            if (!std::ranges::all_of(sources, [&](auto const& source) {
+                    if (!append_port(source.channel, graph_jit::PortDirection::output)) return false;
+                    route += ':' + (source.node_ref_occurrence ? std::to_string(*source.node_ref_occurrence) : "-");
+                    return true;
+                })) continue;
+            route += " -> ";
+            if (!std::ranges::all_of(wire.target_channels, [&](auto target) {
+                    return append_port(target, graph_jit::PortDirection::input);
+                })) continue;
+            route += ':' + (wire.target_symbolic_node ? std::to_string(*wire.target_symbolic_node) : "-");
+            auto const group = wire_identity_counts[route]++;
+            set_lowering_identity(stage.bundle, {
+                .graph = std::string(resolved_graph.node_bundles.bundle(stage.bundle).type_identity()),
+                .symbolic_node = std::move(route), .direct_member = group,
+            });
         }
         std::vector<GraphJitConnectionReference> feedback_connections;
         graph_jit::LoweringInput lowering_input{
@@ -2501,11 +2578,20 @@ public:
             .observation_layout_reuse = observation_layout_reuse ? &*observation_layout_reuse : nullptr,
             .feedback_connections = &feedback_connections,
         };
-        auto lowering = graph_jit::lower_configured_graph_to_llvm(lowering_input, *output);
+        auto lowering = graph_jit::lower_configured_graph_to_llvm(lowering_input, std::move(resolved_ports->ports), *output);
         if (!lowering) {
             result.diagnostics.push_back(diagnostic(
                 GraphJitDiagnosticStage::lowering,
                 std::move(lowering.error())));
+            for (auto& wire : feedback_connections) {
+                if (wire.kind != PortKind::sample) continue;
+                auto const stage = std::ranges::find(wire_conversions, wire.index,
+                    &graph_jit::detail::WireConversionStage::incoming_connection_index);
+                if (stage != wire_conversions.end()) wire.index = stage->connection_index;
+            }
+            std::ranges::sort(feedback_connections);
+            feedback_connections.erase(std::unique(feedback_connections.begin(), feedback_connections.end()),
+                feedback_connections.end());
             result.diagnostics.back().feedback_connections = std::move(feedback_connections);
             return result;
         }

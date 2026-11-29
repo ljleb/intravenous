@@ -47,7 +47,7 @@ struct NodeImplementation {
     std::size_t node_bundle = 0;
     std::optional<NodeBundlePortId> resolved_module_input{};
     std::optional<std::size_t> observation_slot{};
-    bool native_background_node = false;
+    bool native_intrinsic = false;
     ContinuousInputConfig const* module_input_config = nullptr;
     RegisteredNodeTypeIdentity identity{};
     NodeCodeKey code_key{};
@@ -200,5 +200,6 @@ struct LoweringOutput {
 
 std::expected<LoweringOutput, std::string> lower_configured_graph_to_llvm(
     LoweringInput& input,
+    ResolvedPortRealization port_realization,
     llvm::Module& output_module);
 } // namespace iv::graph_jit

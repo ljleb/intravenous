@@ -199,8 +199,10 @@ constexpr auto resampler_source_begin = iv::GlobalIndex::from_signed(
     std::numeric_limits<std::int64_t>::max() - 1);
 
 template<int Pace, iv::OutputRealization Realization = iv::OutputRealization::buffered,
-    bool RejectTailDemand = false>
+    bool RejectTailDemand = false, std::int64_t Begin = resampler_source_begin.signed_value()>
 struct ResamplerSource {
+    static constexpr auto begin = iv::GlobalIndex::from_signed(Begin);
+
     static constexpr auto outputs() {
         return std::array{iv::output<iv::Sample>({"out", "Out"},
             iv::OutputProduction::coverage, Realization)};
@@ -212,8 +214,8 @@ struct ResamplerSource {
 
     void propagate_forward_coverage(iv::PropagateForwardCoverageContext<ResamplerSource>& ctx) const {
         std::array<iv::GlobalIndexRange, RejectTailDemand ? 3 : 2> regions{};
-        regions[0] = {resampler_source_begin, 3};
-        regions[1] = {resampler_source_begin.advanced_by(4), 2};
+        regions[0] = {begin, 3};
+        regions[1] = {begin.advanced_by(4), 2};
         if constexpr (RejectTailDemand)
             regions[2] = {iv::GlobalIndex::from_signed(100000), 1};
         auto out = ctx.template output<"out">();
@@ -227,7 +229,7 @@ struct ResamplerSource {
                 if constexpr (RejectTailDemand)
                     IV_ASSERT(run.position(slot) != iv::GlobalIndex::from_signed(100000),
                         "replay evaluated taps due after its final callback");
-                auto const offset = resampler_source_begin.forward_distance_to(run.position(slot));
+                auto const offset = begin.forward_distance_to(run.position(slot));
                 auto const value = 2.f * static_cast<float>(offset + 1);
                 run.value(slot, 0) = iv::Sample{value};
             }
@@ -321,6 +323,44 @@ void replay_computed_resampler_module(iv::GraphBuilder& graph) {
     graph.outputs();
 }
 IV_MODULE("iv.test.resampler.computed_replay", replay_computed_resampler_module, "Computed resampler replay");
+
+struct SampleResamplerPositions {
+    static constexpr auto outputs() {
+        return std::array{iv::output<iv::Sample>("position", iv::OutputProduction::coverage)};
+    }
+
+    void propagate_forward_coverage(iv::PropagateForwardCoverageContext<SampleResamplerPositions>& ctx) const {
+        auto const zero = iv::GlobalIndex::from_signed(0);
+        std::array const regions{iv::GlobalIndexRange{zero, 2}, iv::GlobalIndexRange{zero.advanced_by(3), 1}};
+        ctx.output<"position">().publish(regions);
+    }
+
+    void tock_coverage(iv::TockCoverageContext<SampleResamplerPositions>& ctx) const {
+        constexpr std::array positions{0.5f, 4.25f, 0.f, 4.5f};
+        for (auto run : ctx.output<"position">().prepared_runs())
+            for (std::size_t slot = 0; slot < run.size(); ++slot)
+                run.value(slot) = iv::Sample{positions[run.position(slot).signed_value()]};
+    }
+};
+
+void replay_sample_position_resampler_module(iv::GraphBuilder& graph) {
+    using namespace iv;
+    auto curve = details::configure_concrete_node<SampleResamplerPositions>(graph);
+    auto data = details::configure_concrete_node<ResamplerSource<1, OutputRealization::buffered, false, 0>>(graph);
+    auto resampler = graph.subgraph([&](iv::SubgraphBuilder& boundary) {
+        auto const position = boundary.input<FractionalGlobalIndex>("Position",
+            InputAccess::sequential, {.accept_sample_positions = true});
+        auto const source = boundary.input<Sample>("Source", InputAccess::coverage);
+        auto leaf = details::configure_concrete_node<LinearResampler>(graph);
+        leaf("position"_P = position, "source"_P = source);
+        boundary.outputs(leaf);
+    }, "sample-position-resampler");
+    resampler("position"_P = curve, "source"_P = data);
+    auto window = graph.node<"iv.test.replay.window">(std::int64_t{0}, std::uint64_t{8});
+    window(resampler);
+    graph.outputs();
+}
+IV_MODULE("iv.test.resampler.sample_position", replay_sample_position_resampler_module, "Sample position resampler replay");
 
 struct DeferredResamplerProbe {
     struct State { std::size_t samples = 0; };

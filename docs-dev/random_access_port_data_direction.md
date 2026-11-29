@@ -331,14 +331,43 @@ optimization while the audio system is still being completed. `FractionalGlobalI
 audio amplitude type, but it belongs in the same transported-value registry because it
 uses the same port/storage/lowering machinery.
 
-The initial direction does **not** add implicit conversions between registered value
-types. A direct connection requires the source and target to resolve to the same value
-type. When a representation change is useful, an explicit conversion/DSP node owns its
-rounding, overflow, precision and other semantic choices. This is intentionally
-conservative: a one-way implicit conversion such as `Sample -> FractionalGlobalIndex` can be
-added later without changing either type's representation if experience shows that it
-is universally useful. A semantic transform such as waveform <-> FFT remains a DSP
-node rather than an implicit type conversion.
+### Implicit conversions on wires
+
+_Accepted design, 2026-11-28._
+
+Each required continuous port resolves to one registered value type for the instance.
+All wires on that port use that resolved type at the port boundary. Resolve port
+declarations, constructor anchors, and node-authored type equalities first. Then
+use those domains to identify every wire that can match directly. Require all
+such matches together. If they conflict, report ambiguity and identify the
+conflicting ports. Wire order, the number of matching wires, and the availability
+of conversions have no bearing on which type is inferred. A required port with
+multiple remaining types is also ambiguous.
+
+For example, an output that offers `Sample` and `FractionalGlobalIndex` can
+resolve to `Sample` when it feeds a `Sample` input. If it also feeds a fixed
+`FractionalGlobalIndex` input, report ambiguity. The same rule applies when an
+input with both alternatives receives from two sources with different fixed
+types. An author can pin a type or insert an explicit converter to resolve the
+conflict.
+
+After type resolution, a mismatched wire requires a conversion for its ordered
+pair and permission from the destination. Closed continuous value type extensions
+own the declarations and implementations of conversions, including their numeric
+semantics. There is at most one implicit conversion per ordered pair. Implicit
+conversion neither chains through a third type nor changes the wire's timing or
+coverage. Convert covered values before destination composition and fallback.
+A public Sequential module input still supplies its covered fallback in a gap
+after conversion. See [Sequential module-input coverage](./automation_and_background_migration_plan.md#coverage-after-sequential-module-input-resolution-selected).
+A semantic transform such as a waveform to an FFT spectrum remains a DSP node.
+
+The first conversion is `Sample` to `FractionalGlobalIndex`. Resampler Position
+inputs accept it as an absolute coordinate measured in project samples. The
+conversion retains the fraction representable in Q64.64, wraps finite coordinates
+on the global index circle, and maps non-finite values to coordinate zero. An
+explicit converter for the same pair uses the same operation.
+
+[Earlier design](historical/continuous_value_type_matching_before_wire_conversions_2026-11-28.md)
 
 Sparse isolated values do not require a fourth continuous-data representation. If a
 node needs sparse sample/value occurrences, define an event type carrying the value
@@ -519,10 +548,9 @@ ctx.equal(
     ctx.output<"out">().value_type());
 ```
 
-An instance may also anchor one alternative from configuration. The graph-wide solve
-intersects all such finite domains and equalities. An empty intersection is a graph
-constraint error; a value-type variable that is still ambiguous when lowering needs a
-constructor/UI/module choice rather than an arbitrary compiler-selected default.
+An instance may also anchor one alternative from configuration. These finite domains
+and authored equalities determine which wire matches can participate in the
+[implicit conversion rules](#implicit-conversions-on-wires).
 
 For example, an FFT node may anchor the size selected by its constructor:
 

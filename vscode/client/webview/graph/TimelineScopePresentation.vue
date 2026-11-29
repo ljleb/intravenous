@@ -46,7 +46,7 @@ const playback = usePlayback();
 const backgroundPlayheadSeconds = computed(() => playback.backgroundPlayhead.value === null ? null
     : Number(playback.backgroundPlayhead.value) / (playback.state.value?.sampleRate ?? 48000));
 const scope = computed(() => node.value.scope!);
-const { layout, lanes, save, copyNodeDebugDetails, selectedLanes, expandedLanes, implicitOutputModules, finishPointerLock, pointerInput, setTimelineZoomHint,
+const { layout, lanes, save, copyNodeDebugDetails, selectedLanes, implicitOutputModules, finishPointerLock, pointerInput, setTimelineZoomHint,
     profileGraphUi, portsChanged, startObjectDrag } = useGraphEditor();
 function renameLane(instanceId: string, displayName: string, previousDisplayName: string) {
     webviewApi.postMessage({ type: "renameGraphLane", instanceId, displayName, previousDisplayName });
@@ -55,14 +55,12 @@ function openSymbolicNodeSource(address: NodeAddress) {
     webviewApi.postMessage({ type: "openSymbolicNodeSource", nodeKey: addressKey(address) });
 }
 const children = computed(() => profileGraphUi("Build lane presentation data", () => {
-    const boundaries = new Set(scope.value.childScopes?.filter((scope) => scope.hasBoundary).map(({ subject }) => addressKey(subject)));
-    return lanes.value.flatMap(({ node: child, depth, rowKey, hasProjectChildren }) => {
+    return lanes.value.flatMap(({ node: child, depth, rowKey, hasProjectChildren, showModuleBoundary }) => {
         const address = addressKey(child.address);
         const semantic = semanticNodeFromScopeChild(child, scope.value);
         semantic.hasChildren = hasProjectChildren || (child.hasChildren && child.loadState === "ready");
         const lane = { child, depth, rowKey, semantic, moduleBoundary: false };
-        if (!expandedLanes.value.has(rowKey) || !boundaries.has(rowKey)
-            || (!semantic.ports.length && !implicitOutputModules.value.has(address))) return [lane];
+        if (!showModuleBoundary || (!semantic.ports.length && !implicitOutputModules.value.has(address))) return [lane];
         return [lane, { ...lane, depth: depth + 1, rowKey: `${rowKey}/module-ports`, moduleBoundary: true }];
     });
 }));

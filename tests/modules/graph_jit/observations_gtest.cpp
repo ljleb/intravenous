@@ -1542,6 +1542,63 @@ TEST_F(GraphJitRuntimeFixture, SparseComputedWaveformFitsBelowTheBufferedMapping
     EXPECT_FALSE(executor.background_execution_failures().any());
 }
 
+TEST_F(GraphJitRuntimeFixture, PlaybackCacheRefillKeepsWaveformVersion)
+{
+    auto compiled = compile("iv.test.computed.huge_playback", 747);
+    ASSERT_TRUE(compiled.succeeded()) << (compiled.diagnostics.empty() ? "" : compiled.diagnostics.front().message);
+    auto const& graph = *compiled.compiled_graph;
+    auto const& ports = graph.background_evaluation_plan.ports;
+    auto const port = std::ranges::find(ports, std::string{"huge"}, &graph_jit::BackgroundPortPlan::name);
+    ASSERT_NE(port, ports.end());
+    GraphExecutor executor(resources);
+    auto const block_size = graph.specialization.block_size;
+    ASSERT_EQ(executor.stage(compiled.compiled_graph), GraphExecutorStageResult::accepted);
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!executor.active_generation() && std::chrono::steady_clock::now() < deadline) {
+        (void)executor.activate_pending(index(0));
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(executor.active_generation());
+
+    auto read = [&] {
+        std::shared_ptr<ObservationWindowQuery> query;
+        do {
+            query = std::make_shared<ObservationWindowQuery>();
+            query->configured_generation = graph.configured_generation.value_or(graph.project_generation);
+            query->port = port->configured_port;
+            query->operation = &observation_details::sample_operations.back();
+            query->window = {index(0), 8, 8};
+            ObservationCollectRequest collection{.windows = {query}};
+            executor.handle_observation_collect(collection);
+            while (!query->complete.load(std::memory_order_acquire)
+                   && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            if (!query->complete.load(std::memory_order_acquire))
+                return std::shared_ptr<ObservationWindowQuery>{};
+        } while (query->result.status == ObservationWindowResult::Status::pending_execution
+                 && std::chrono::steady_clock::now() < deadline);
+        return query;
+    };
+
+    auto const before = read();
+    ASSERT_TRUE(before);
+    ASSERT_EQ(before->result.status, ObservationWindowResult::Status::ready) << before->result.error;
+    auto const mappings = executor.buffered_storage_usage().mapping_calls;
+    (void)executor.set_playback_running(true);
+    auto const after_initial_reserve = static_cast<std::int64_t>(16 * block_size);
+    while (executor.playback_snapshot().background_playhead.signed_value() < after_initial_reserve
+           && std::chrono::steady_clock::now() < deadline) {
+        executor.render_block(block_size, graph.specialization.sample_rate);
+        std::this_thread::yield();
+    }
+    EXPECT_GE(executor.playback_snapshot().background_playhead.signed_value(), after_initial_reserve);
+    auto const after = read();
+    ASSERT_TRUE(after);
+    ASSERT_EQ(after->result.status, ObservationWindowResult::Status::ready) << after->result.error;
+    EXPECT_GT(executor.buffered_storage_usage().mapping_calls, mappings);
+    EXPECT_EQ(after->result.data_version, before->result.data_version);
+}
+
 TEST_F(GraphJitRuntimeFixture, BackgroundWaveformReadsPublishedTickRecordingWithoutReplayingTheProducer)
 {
     auto compiled = compile("iv.test.graph_jit.state_context.tick_capture_module", 732);

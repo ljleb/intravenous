@@ -358,10 +358,11 @@ ctx.equal(
 ```
 
 An instance may also anchor one alternative from constructor/module configuration.
-Empty intersections and still-ambiguous required value types reject the graph revision;
-GraphJit does not silently select a preferred type. The initial design also performs no
-implicit conversion between distinct registered value types: an explicit conversion or
-DSP node is required when source and target types differ.
+GraphJit applies those constraints before it selects the wires that can match
+directly and solves those matches together. Conflicting direct matches and
+unresolved required port types reject the graph revision. Only after type
+resolution can a mismatched wire use a destination-permitted conversion from
+the closed type extensions. See [Implicit conversions on wires](./random_access_port_data_direction.md#implicit-conversions-on-wires).
 
 GraphJit must resolve both selected value type and every required type-dependent size
 before transient-arena packing, alias selection, persistent-realtime placement, or

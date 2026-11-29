@@ -289,6 +289,21 @@ TEST(ConfiguredGraphBinaryArchive, PreservesReplayEligibilityAndOutputCoverage)
     EXPECT_EQ(replayable_nodes, 1u);
 }
 
+TEST(ConfiguredGraphBinaryArchive, PreservesPermissionToConvertSamplePositions)
+{
+    iv::GraphBuilder graph;
+    auto const position = iv::programmatic::declare_input<iv::FractionalGlobalIndex>(graph, "position", "Position",
+        {.accept_sample_positions = true});
+    graph.outputs(position);
+    auto const archive = iv::serialize_configured_graph(std::move(graph).finish());
+    auto const decoded = iv::deserialize_configured_graph(archive.bytes, {}, archive.node_configs);
+
+    auto const inputs = decoded.public_ports.inputs(decoded.node_bundles);
+    ASSERT_EQ(inputs.size(), 1u);
+    EXPECT_TRUE(iv::sequential_input_metadata<iv::FractionalGlobalIndex>(
+        iv::sequential_input_properties(iv::continuous_properties(inputs.front()))).accept_sample_positions);
+}
+
 TEST(ConfiguredGraphBinaryArchive, RoundTripsConnectionLocalDetachMetadata)
 {
     iv::ConfiguredSampleConnection sample{

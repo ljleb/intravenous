@@ -728,3 +728,34 @@ with default settings, with zero underruns, missed driver periods, or slot
 fallbacks. The 25-second shared-driver replay spent 0.21 s in background
 transactions. Explicit `--sample-preparation remap` still ran without the
 pool for comparison.
+
+### Playback preparation profile, 2026-11-29
+
+Two 15-second runs used the same saved `simple_sine` graph, silent PipeWire
+output, and observation requests. The graph ran at 48 kHz with 256-frame
+blocks. The requests included 22 waveform windows.
+
+| Measure | Baseline runs | Optimized runs |
+| --- | ---: | ---: |
+| Server CPU time | 7.45–8.18 s | 3.85–4.01 s |
+| Silenced blocks | 20–42 | 2–3 |
+| Virtual bytes mapped during preparation | 2.87–2.94 GiB | 38.6–38.8 MiB |
+| Upper bound for 99th-percentile preparation transaction time | 2.9–3.2 ms | 2.0–2.1 ms |
+
+`replace_tock_region()` groups complete pages into aligned groups of
+power-of-two sizes. As a Region grows within a page, the preceding pages
+keep their mappings. A view keeps its mapping when its backing pages match
+the current Region.
+
+`prepare_playback()` keeps the existing playback reserve until it reaches
+the refill threshold. Deferred tap requests can still wake the worker
+before that threshold. The new data for those requests and the existing
+reserve go into the same playback snapshot.
+
+The observation data version advances when recording input or graph
+reconciliation changes the data. Filling the playback cache keeps the same
+version. Waveform windows can therefore share that version across cache refills.
+
+In one instrumented run before the observation change, all 16 missed
+blocks waited for deferred taps. A waveform query occupied the same worker
+for up to 9 ms. The optimized runs still recorded occasional deadline misses.

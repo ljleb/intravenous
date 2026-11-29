@@ -27,6 +27,31 @@ struct TransportPosition {
     }
 };
 
+struct SampleToPosition {
+    static constexpr auto replay_mode = TickReplayMode::enabled;
+
+    static constexpr auto inputs()
+    {
+        return std::array{input<Sample>("in", "Samples", "Position in Samples")};
+    }
+
+    static constexpr auto outputs()
+    {
+        return std::array{output<FractionalGlobalIndex>("position", "Position")};
+    }
+
+    void propagate_forward_coverage(PropagateForwardCoverageContext<SampleToPosition>& ctx) const
+    {
+        ctx.output<"position">().publish(ctx.input<"in">().coverage());
+    }
+
+    void tick(TickSampleContext<SampleToPosition> const& ctx) const
+    {
+        ctx.output<"position">().push(ContinuousValueType<FractionalGlobalIndex>::convert_wire_value(
+            std::type_identity<Sample>{}, ctx.input<"in">().get()));
+    }
+};
+
 struct LinearResampler {
     static constexpr auto replay_mode = TickReplayMode::enabled;
     static constexpr auto layout = mono_planar_channel_layout;
@@ -34,7 +59,8 @@ struct LinearResampler {
     static constexpr auto inputs()
     {
         return std::tuple{
-            input<FractionalGlobalIndex>({"position", "Position"}, InputAccess::sequential),
+            input<FractionalGlobalIndex>("position", "Position", InputAccess::sequential,
+                {.accept_sample_positions = true}),
             input<Sample>({"source", "Source"}, InputAccess::coverage, InputContentAccess::windowed),
         };
     }

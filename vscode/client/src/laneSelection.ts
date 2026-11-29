@@ -15,7 +15,14 @@ export function orderLanes<T extends { address: NodeAddress }>(lanes: readonly T
     return [...ordered, ...remaining.values()];
 }
 
-export type GraphLane = { node: GraphScopeNode; depth: number; rowKey: string; parentRowKey?: string; hasProjectChildren?: boolean };
+export type GraphLane = {
+    node: GraphScopeNode;
+    depth: number;
+    rowKey: string;
+    parentRowKey?: string;
+    hasProjectChildren?: boolean;
+    showModuleBoundary?: boolean;
+};
 
 function mergeLaneChildren(source: readonly GraphScopeNode[], project: readonly GraphScopeNode[],
     positions: ReadonlyMap<string, number>): readonly GraphScopeNode[] {
@@ -33,7 +40,7 @@ function mergeLaneChildren(source: readonly GraphScopeNode[], project: readonly 
 
 export function expandedGraphLanes(scope: GraphScope, order: readonly string[],
     expanded: Pick<ReadonlySet<string>, "has">, parents = readGraphViewState(scope.presentation).laneParents): GraphLane[] {
-    const childNodes = new Map(scope.childScopes?.map(({ subject, nodes }) => [addressKey(subject), nodes]));
+    const childScopes = new Map(scope.childScopes?.map((children) => [addressKey(children.subject), children]));
     const fallbacks = laneParentFallbacks(scope);
     const positions = new Map(order.map((key, index) => [key, index]));
     const hosted = new Map<string, GraphScopeNode[]>();
@@ -63,10 +70,12 @@ export function expandedGraphLanes(scope: GraphScope, order: readonly string[],
         const node = group.nodes[group.index++];
         const rowKey = addressKey(laneOccurrenceAddress(node));
         const placed = hosted.get(rowKey);
+        const isExpanded = expanded.has(rowKey);
+        const childScope = isExpanded ? childScopes.get(rowKey) : undefined;
         lanes.push({ node, depth: pending.length - 1, rowKey, parentRowKey: group.parentRowKey,
-            hasProjectChildren: !!placed?.length });
-        if (!expanded.has(rowKey)) continue;
-        const children = childNodes.get(rowKey);
+            hasProjectChildren: !!placed?.length, showModuleBoundary: !!node.isModule && !!childScope?.hasBoundary });
+        if (!isExpanded) continue;
+        const children = childScope?.nodes;
         const siblings = children && placed ? mergeLaneChildren(children, placed, positions) : children ?? placed;
         if (siblings?.length) pending.push({ nodes: siblings, index: 0, parentRowKey: rowKey });
     }

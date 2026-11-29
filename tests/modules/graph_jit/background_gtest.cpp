@@ -2841,9 +2841,20 @@ TEST_F(GraphJitRuntimeFixture, OutputlessTickSinkPreparesItsCompleteRandomAccess
 
 TEST_F(GraphJitRuntimeFixture, BackgroundResamplerReplaysExactFractionalPositions)
 {
-    for (auto const* module : {"iv.test.resampler.replay", "iv.test.resampler.computed_replay"}) {
-        SCOPED_TRACE(module);
-        auto compiled = compile(module, 3016);
+    struct Case {
+        char const* module;
+        std::array<float, 8> expected;
+        bool converts_positions = false;
+    };
+    constexpr std::array existing{11.f, 5.f, 11.f, 3.f, 5.f, 0.f, 4.f, 10.f};
+    for (auto const& test : std::array{
+            Case{"iv.test.resampler.replay", existing},
+            Case{"iv.test.resampler.computed_replay", existing},
+            // At gaps the public Sequential input supplies position zero.
+            Case{"iv.test.resampler.sample_position", {3.f, 10.5f, 2.f, 11.f, 2.f, 2.f, 2.f, 2.f}, true},
+        }) {
+        SCOPED_TRACE(test.module);
+        auto compiled = compile(test.module, 3016);
         ASSERT_TRUE(compiled.succeeded())
             << (compiled.diagnostics.empty() ? "" : compiled.diagnostics.front().message);
         auto const& graph = *compiled.compiled_graph;
@@ -2868,6 +2879,19 @@ TEST_F(GraphJitRuntimeFixture, BackgroundResamplerReplaysExactFractionalPosition
         auto prepared = transaction.execute();
         ASSERT_TRUE(prepared) << prepared.error();
         ASSERT_EQ(prepared->status, iv::BackgroundEvaluationStatus::committed);
+        if (test.converts_positions) {
+            auto const conversion_output = std::ranges::find_if(plan.ports, [](auto const& port) {
+                return port.direction == iv::graph_jit::PortDirection::output
+                    && port.continuous_geometry.value_type == iv::continuous_value_type_id_v<iv::FractionalGlobalIndex>
+                    && !port.tick_coverage.empty();
+            });
+            ASSERT_NE(conversion_output, plan.ports.end());
+            auto const port = static_cast<iv::graph_jit::BackgroundPortIndex>(conversion_output - plan.ports.begin());
+            auto const change = std::ranges::find_if(prepared->coverage.output_changes,
+                [&](auto const& output) { return output.port == port; });
+            ASSERT_NE(change, prepared->coverage.output_changes.end());
+            EXPECT_EQ(change->coverage, index_coverage({{0, 2}, {3, 4}}));
+        }
 
         auto const persisted = std::ranges::find_if(plan.storage.ports, [&](auto const& port) {
             return port.output_port == output && port.storage == iv::graph_jit::PortStorageKind::persisted_data;
@@ -2879,9 +2903,8 @@ TEST_F(GraphJitRuntimeFixture, BackgroundResamplerReplaysExactFractionalPosition
         auto pinned = reader.pin();
         auto const* region = pinned->find_sample_region(handle, index(0));
         ASSERT_NE(region, nullptr);
-        constexpr std::array expected{11.f, 5.f, 11.f, 3.f, 5.f, 0.f, 4.f, 10.f};
-        for (std::size_t offset = 0; offset < expected.size(); ++offset)
-            EXPECT_FLOAT_EQ(region->at(index(0).advanced_by(offset), 0).value, expected[offset]);
+        for (std::size_t offset = 0; offset < test.expected.size(); ++offset)
+            EXPECT_FLOAT_EQ(region->at(index(0).advanced_by(offset), 0).value, test.expected[offset]);
     }
 }
 

@@ -1056,6 +1056,48 @@ TEST(PersistedDataStore, HugeLogicalRegionSharesPreparedViewsOnUnchangedPagesAcr
 }
 
 TEST(PersistedDataStore,
+     GrowingLogicalRegionKeepsCompletedPagesMappedAcrossShortAppends)
+{
+    iv::PersistedDataStore store;
+    auto const output = store.resolve_output(stable_output(iv::PortKind::sample, "growing"));
+    auto const page_frames = store.buffered_storage_usage().page_size / sizeof(iv::Sample);
+    auto const logical = range(0, page_frames * 8);
+    auto const layout = iv::mono_planar_channel_layout;
+    auto append = [&](std::uint64_t revision, iv::GlobalIndexRange window, float value) {
+        iv::PersistedSampleRegion write{.output = output, .range = logical,
+            .layout = layout, .geometry = sample_geometry()};
+        write.set_prepared_windows({sample_region(output, window, value, layout)});
+        auto candidate = store.begin_candidate(revision);
+        candidate.replace_sample_regions(output, layout, sample_geometry(), {}, std::array{logical},
+            {{0, std::move(write)}});
+        return store.publish(std::move(candidate));
+    };
+
+    auto const tail_begin = static_cast<std::int64_t>(2 * page_frames);
+    ASSERT_EQ(append(1, range(0, 2 * page_frames + 1), 1.0f), iv::PersistedDataPublishResult::published);
+    auto previous_reader = store.register_reader();
+    auto previous = previous_reader.pin();
+    auto const& initial = previous->sample_regions(output, layout).front();
+    auto const* prefix = initial.prepared_window(index(0));
+    ASSERT_NE(prefix, nullptr);
+    ASSERT_NE(prefix->storage_data(), nullptr);
+    EXPECT_EQ(prefix->range, range(0, 2 * page_frames));
+
+    ASSERT_EQ(append(2, range(tail_begin + 1, 2), 7.0f), iv::PersistedDataPublishResult::published);
+    auto reader = store.register_reader();
+    auto current = reader.pin();
+    auto const& updated = current->sample_regions(output, layout).front();
+    ASSERT_EQ(updated.range, logical);
+    ASSERT_NE(updated.prepared_window(index(0)), nullptr);
+    EXPECT_EQ(updated.prepared_window(index(0))->storage_data(), prefix->storage_data());
+    EXPECT_EQ(updated.materialized_coverage(), iv::IndexCoverage{range(0, 2 * page_frames + 3)});
+    EXPECT_EQ(initial.materialized_coverage(), iv::IndexCoverage{range(0, 2 * page_frames + 1)});
+    EXPECT_FLOAT_EQ(updated.at(index(tail_begin), 0).value, initial.at(index(tail_begin), 0).value);
+    EXPECT_FLOAT_EQ(updated.at(index(tail_begin + 1), 0).value, 7.0f);
+    EXPECT_FLOAT_EQ(updated.at(index(tail_begin + 2), 0).value, 8.0f);
+}
+
+TEST(PersistedDataStore,
      DisjointPartialRegionBatchesConvergeToPublishedLogicalOrder)
 {
     iv::PersistedDataStore store;

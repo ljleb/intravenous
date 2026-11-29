@@ -2,6 +2,7 @@
 #include <intravenous/graph/builder/node_bundles.hpp>
 #include <intravenous/graph/configured_graph.hpp>
 #include <intravenous/graph_jit/port_realization.h>
+#include <intravenous/graph_jit/wire_conversion.h>
 #include <intravenous/node/tick.h>
 
 #include <gtest/gtest.h>
@@ -88,6 +89,36 @@ struct SampleSource {
         return std::array{iv::output<iv::Sample>({"out", "Out"}, iv::OutputProduction::sequential)};
     }
     void tick_block(iv::TickBlockContext<SampleSource> const&) const {}
+};
+
+template<class Value, bool EnableConversion = false>
+struct TypedSink {
+    static constexpr auto inputs()
+    {
+        if constexpr (EnableConversion)
+            return std::array{iv::input<Value>("in", iv::InputAccess::sequential,
+                {.accept_sample_positions = true})};
+        else
+            return std::array{iv::input<Value>("in")};
+    }
+
+    void tick_block(iv::TickBlockContext<TypedSink> const&) const {}
+};
+
+struct SlowPositionSink : TypedSink<iv::FractionalGlobalIndex, true> {
+    void constrain_ports(iv::ConstrainPortsContext<SlowPositionSink>& ctx) const
+    {
+        ctx.input<"in">().pace() = iv::PortPace::from_exponent(-1);
+    }
+    void tick_block(iv::TickBlockContext<SlowPositionSink> const&) const {}
+};
+
+struct SlowSampleSource : SampleSource {
+    void constrain_ports(iv::ConstrainPortsContext<SlowSampleSource>& ctx) const
+    {
+        ctx.output<"out">().pace() = iv::PortPace::from_exponent(-1);
+    }
+    void tick_block(iv::TickBlockContext<SlowSampleSource> const&) const {}
 };
 
 struct RateDoubler {
@@ -480,6 +511,90 @@ TEST(PortRealization, ConfiguredNodeInstanceAnchorsOneDeclaredAlternative)
     EXPECT_EQ(
         realized->output(node, 0).value_type,
         iv::ContinuousValueTypeId::fractional_global_index);
+}
+
+TEST(PortRealization, ConflictingDirectMatchesAreAmbiguousInEitherWireOrder)
+{
+    for (auto const reverse : {false, true}) {
+        iv::ConfiguredGraph graph;
+        auto const choice = append(graph, MixedIdentity{});
+        auto const sample = append(graph, TypedSink<iv::Sample>{});
+        auto const position = append(graph, TypedSink<iv::FractionalGlobalIndex, true>{});
+        std::array targets{sample, position};
+        if (reverse) std::swap(targets[0], targets[1]);
+        for (auto target : targets)
+            graph.connections.record_configured_sample_connection(mono_connection(choice, 0, target, 0));
+
+        auto const realized = iv::graph_jit::resolve_port_realization(graph);
+        ASSERT_FALSE(realized);
+        EXPECT_NE(realized.error().find("conflicting direct connections"), std::string::npos);
+        for (auto target : targets)
+            EXPECT_NE(realized.error().find("bundle " + std::to_string(target)), std::string::npos);
+    }
+}
+
+TEST(PortRealization, AnAnchorPermitsConversionOnlyOnTheMismatchedWire)
+{
+    iv::ConfiguredGraph graph;
+    auto const source = append(graph, AnchoredChoice{});
+    auto const sample = append(graph, MixedIdentity{});
+    auto const position = append(graph, TypedSink<iv::FractionalGlobalIndex, true>{});
+    graph.connections.record_configured_sample_connection(mono_connection(source, 0, position, 0));
+    graph.connections.record_configured_sample_connection(mono_connection(source, 0, sample, 0));
+
+    auto const realized = iv::graph_jit::resolve_graph_ports(graph, 0);
+    ASSERT_TRUE(realized) << realized.error();
+    EXPECT_EQ(realized->ports.input(sample, 0).value_type, iv::ContinuousValueTypeId::sample);
+    ASSERT_EQ(realized->wire_conversions.size(), 1u);
+    auto const& conversion = realized->wire_conversions.front();
+    EXPECT_EQ(conversion.connection_index, 0u);
+    EXPECT_EQ(conversion.source, iv::ContinuousValueTypeId::sample);
+    EXPECT_EQ(conversion.target, iv::ContinuousValueTypeId::fractional_global_index);
+}
+
+TEST(PortRealization, ConflictingDirectSourcesLeaveAMixedInputAmbiguous)
+{
+    iv::ConfiguredGraph graph;
+    auto const sample = append(graph, SampleSource{});
+    auto const position = append(graph, FractionalSource{});
+    auto const target = append(graph, MixedIdentity{});
+    graph.connections.record_configured_sample_connection(mono_connection(sample, 0, target, 0));
+    graph.connections.record_configured_sample_connection(mono_connection(position, 0, target, 0));
+
+    auto const realized = iv::graph_jit::resolve_port_realization(graph);
+    ASSERT_FALSE(realized);
+    EXPECT_NE(realized.error().find("conflicting direct connections"), std::string::npos);
+}
+
+TEST(PortRealization, AFixedDestinationMustAllowTheConversion)
+{
+    iv::ConfiguredGraph graph;
+    auto const source = append(graph, SampleSource{});
+    auto const position = append(graph, TypedSink<iv::FractionalGlobalIndex>{});
+    graph.connections.record_configured_sample_connection(mono_connection(source, 0, position, 0));
+
+    auto const realized = iv::graph_jit::resolve_port_realization(graph);
+    ASSERT_FALSE(realized);
+    EXPECT_NE(realized.error().find("no permitted conversion"), std::string::npos);
+}
+
+TEST(PortRealization, WireConversionKeepsTheResolvedPaceOfASlowerPort)
+{
+    iv::ConfiguredGraph graph;
+    auto const source = append(graph, SlowSampleSource{});
+    auto const position = append(graph, SlowPositionSink{});
+    graph.connections.record_configured_sample_connection(mono_connection(source, 0, position, 0));
+
+    auto const before = iv::graph_jit::resolve_graph_ports(graph, 0);
+    ASSERT_TRUE(before) << before.error();
+    ASSERT_EQ(before->ports.execution_rate(position), iv::PortPace{});
+    auto const stages = iv::graph_jit::detail::expand_wire_conversions(graph, *before);
+    ASSERT_EQ(stages.size(), 1u);
+    auto const after = iv::graph_jit::resolve_port_realization(graph);
+    ASSERT_TRUE(after) << after.error();
+    EXPECT_EQ(after->execution_rate(source), before->ports.execution_rate(source));
+    EXPECT_EQ(after->execution_rate(position), before->ports.execution_rate(position));
+    EXPECT_EQ(after->input(position, 0).absolute_pace, iv::PortPace::from_exponent(-1));
 }
 
 TEST(PortRealization, PropagatesValueTypesAcrossSubgraphBoundaries)

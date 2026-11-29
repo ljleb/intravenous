@@ -3,6 +3,7 @@
 #include <intravenous/basic_nodes/automation.h>
 #include <intravenous/basic_nodes/beats.h>
 #include <intravenous/basic_nodes/click_detector.h>
+#include <intravenous/basic_nodes/resampling.h>
 #include <intravenous/basic_nodes/sampler.h>
 #include <intravenous/basic_nodes/shaping.h>
 #include <intravenous/graph/reflected_node_description.h>
@@ -2079,6 +2080,65 @@ TEST(TickPointwiseExecution, StereoClipPreservesChannelsAndHasReplayableComputed
 
     std::array<iv::Sample, 8> const expected{0.0f, 0.5f, -1.0f, 1.0f, 1.0f, -1.0f, -0.25f, 0.0f};
     EXPECT_EQ(clipped, expected);
+}
+
+TEST(TickPointwiseExecution, SampleToPositionPreservesFractionsAcrossTheIndexSeam)
+{
+    auto const infinity = std::numeric_limits<float>::infinity();
+    auto const nan = std::numeric_limits<float>::quiet_NaN();
+    std::array<iv::Sample, 8> samples{12.25f, -0.5f, -12.25f, 0x1p63f, 0x1p64f, 0x1.000002p64f, infinity, nan};
+    std::array<iv::FractionalGlobalIndex, samples.size()> positions{};
+    auto const geometry = iv::continuous_value_storage_geometry(
+        iv::continuous_value_type_id_v<iv::FractionalGlobalIndex>, std::nullopt);
+    ASSERT_TRUE(geometry);
+    std::array inputs{sample_input_binding(samples)};
+    iv::ReflectedContinuousPortStorageBinding storage{
+        .geometry = *geometry, .value_capacity = positions.size(),
+    };
+    storage.channels[0] = {
+        .storage = reinterpret_cast<std::byte*>(positions.data()),
+        .value_capacity = positions.size(),
+        .value_stride_bytes = sizeof(positions[0]),
+    };
+    std::array outputs{iv::ReflectedContinuousOutputPortBinding{.storage = storage}};
+    iv::SampleToPosition node;
+    auto const operations = iv::details::node_compiler_operations<iv::SampleToPosition>();
+    operations.tick_block(&node, {
+        .continuous_input_bindings = inputs, .continuous_output_bindings = outputs,
+    }, index(0), samples.size());
+
+    constexpr auto quarter = std::uint64_t{1} << 62;
+    using Position = iv::FractionalGlobalIndex;
+    std::array const expected{
+        Position::from_parts(index(12), quarter),
+        Position::from_parts(index(-1), 2 * quarter),
+        Position::from_parts(index(-13), 3 * quarter),
+        Position::from_global(index(std::numeric_limits<std::int64_t>::min())),
+        Position{},
+        Position::from_global(index(std::int64_t{1} << 41)),
+        Position{},
+        Position{},
+    };
+    EXPECT_EQ(positions, expected);
+}
+
+TEST(TickPointwiseExecution, SampleToPositionUsesItsInputCoverageForReplay)
+{
+    iv::SampleToPosition node;
+    auto const request = iv::details::make_node_build_request(node);
+    ASSERT_NE(request.compiler_record, nullptr);
+    EXPECT_EQ(request.compiler_record->replay_mode, iv::TickReplayMode::enabled);
+    auto storage = iv::details::copy_node_config_bytes(
+        request.config, request.config_size, request.config_alignment);
+    auto const description = iv::details::materialize_node_description(request, std::move(storage));
+
+    ASSERT_EQ(description.tick_output_coverage.size(), 1u);
+    auto const& rule = description.tick_output_coverage.front();
+    EXPECT_EQ(rule.kind, iv::PortKind::sample);
+    EXPECT_EQ(rule.output, 0u);
+    EXPECT_EQ(rule.terms, (std::vector{iv::details::TickCoverageTerm{
+        .op = iv::details::TickCoverageOp::input, .kind = iv::PortKind::sample, .first = 0,
+    }}));
 }
 
 TEST(BackgroundDspPorts, EphemeralWritesDoNotObserveOutputDisposition)

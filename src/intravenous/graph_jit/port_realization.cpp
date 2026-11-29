@@ -350,6 +350,7 @@ class PortRealizationSolver {
     ScalarEquivalenceSolver<std::size_t> latencies_ {};
     ScalarEquivalenceSolver<CoverageOrdering, true> orderings_ {};
     std::vector<BundleVariables> bundles_ {};
+    std::vector<ResolvedContinuousWireConversion> wire_conversions_ {};
 
     [[nodiscard]] std::size_t type_root(std::size_t variable)
     {
@@ -848,20 +849,33 @@ class PortRealizationSolver {
 
     [[nodiscard]] std::expected<void, std::string> apply_connection_constraints()
     {
-        for (auto const& connection : graph_.connections.configured_sample_connections()) {
+        struct Wire {
+            std::size_t index;
+            PortConstraintRef source_ref;
+            PortConstraintRef target_ref;
+            NodeBundleHandle source_bundle;
+            NodeBundleHandle target_bundle;
+            bool direct = false;
+        };
+        std::vector<Wire> wires;
+        auto const connections = graph_.connections.configured_sample_connections();
+        wires.reserve(connections.size());
+        for (std::size_t index = 0; index < connections.size(); ++index) {
+            auto const& connection = connections[index];
             if (!connection.target_channels.empty() && std::ranges::all_of(connection.target_channels,
                     [&](auto target) { return takeovers_.replaces(connection, target); })) continue;
-            std::optional<PortVariables const*> representative;
+            if (connection.source_channels.empty() || connection.target_channels.empty())
+                return std::unexpected("configured continuous connection contains no ports");
+            auto const source = connection.source_channels.front().channel;
+            auto const target = *std::ranges::find_if(connection.target_channels,
+                [&](auto channel) { return !takeovers_.replaces(connection, channel); });
+            auto const& output = bundles_.at(source.bundle).outputs.at(source.port);
+            auto const& input = bundles_.at(target.bundle).inputs.at(target.port);
             std::optional<std::size_t> ordering_representative;
-            auto connect = [&](PortVariables const& candidate) -> std::expected<void, std::string> {
-                if (!representative) {
-                    representative = &candidate;
-                } else {
-                    auto result = equate_continuous_ports(
-                        **representative, candidate,
-                        "continuous connection", false);
-                    if (!result) return result;
-                }
+            auto connect = [&](PortVariables const& representative, PortVariables const& candidate)
+                -> std::expected<void, std::string> {
+                if (auto result = equate_continuous_ports(representative, candidate,
+                        "continuous connection channel group", false); !result) return result;
                 if (candidate.ordering) {
                     if (ordering_representative) {
                         return orderings_.unite(
@@ -872,19 +886,84 @@ class PortRealizationSolver {
                 }
                 return {};
             };
-            for (auto const& source : connection.source_channels) {
-                auto result = connect(
-                    bundles_.at(source.channel.bundle)
-                        .outputs.at(source.channel.port));
+            for (auto const& channel : connection.source_channels) {
+                auto result = connect(output,
+                    bundles_.at(channel.channel.bundle).outputs.at(channel.channel.port));
                 if (!result) return result;
             }
-            for (auto const& target : connection.target_channels) {
-                if (takeovers_.replaces(connection, target)) continue;
-                auto result = connect(bundles_.at(target.bundle).inputs.at(target.port));
+            for (auto const& channel : connection.target_channels) {
+                if (takeovers_.replaces(connection, channel)) continue;
+                auto result = connect(input, bundles_.at(channel.bundle).inputs.at(channel.port));
                 if (!result) return result;
             }
-            if (!representative)
-                return std::unexpected("configured continuous connection contains no ports");
+            wires.push_back({index,
+                {PortConstraintDirection::output, PortKind::sample, source.port},
+                {PortConstraintDirection::input, PortKind::sample, target.port},
+                source.bundle, target.bundle});
+        }
+
+        auto output = [&](Wire const& wire) -> PortVariables const& {
+            return bundles_[wire.source_bundle].outputs[wire.source_ref.port_index];
+        };
+        auto input = [&](Wire const& wire) -> PortVariables const& {
+            return bundles_[wire.target_bundle].inputs[wire.target_ref.port_index];
+        };
+        auto domain = [&](PortVariables const& endpoint) {
+            return type_variables_[type_root(*endpoint.value_type)].domain;
+        };
+        auto describe_wire = [&](Wire const& wire) {
+            return port_name(wire.source_bundle, wire.source_ref)
+                + " -> " + port_name(wire.target_bundle, wire.target_ref);
+        };
+        // Classify from the same domains before any wire can narrow them.
+        for (auto& wire : wires)
+            wire.direct = !(domain(output(wire)) & domain(input(wire))).empty();
+        for (auto const& wire : wires) {
+            if (!wire.direct) continue;
+            auto const first = type_root(*output(wire).value_type);
+            auto const second = type_root(*input(wire).value_type);
+            if (auto result = unite_types(first, second, "direct continuous connection"); !result) {
+                std::string error = "ambiguous continuous value type: conflicting direct connections";
+                for (auto const& candidate : wires) {
+                    if (!candidate.direct) continue;
+                    auto const from = type_root(*output(candidate).value_type);
+                    auto const to = type_root(*input(candidate).value_type);
+                    if (from == first || from == second || to == first || to == second)
+                        error += "\n  " + describe_wire(candidate);
+                }
+                return std::unexpected(std::move(error));
+            }
+        }
+        for (auto const& wire : wires) {
+            if (wire.direct) {
+                if (auto result = sizes_.unite(*output(wire).size, *input(wire).size,
+                        "continuous connection"); !result) return result;
+                continue;
+            }
+            auto const from = domain(output(wire)).sole_type();
+            auto const to = domain(input(wire)).sole_type();
+            if (!from || !to)
+                return std::unexpected("unresolved continuous value-type alternatives on "
+                    + describe_wire(wire) + ": " + describe(domain(output(wire)))
+                    + " -> " + describe(domain(input(wire))));
+            auto const& connection = connections[wire.index];
+            for (auto const& channel : connection.target_channels) {
+                if (takeovers_.replaces(connection, channel)) continue;
+                auto const config = graph_.node_bundles.resolve_sample_input(
+                    {channel.bundle, PortKind::sample, channel.port}).config;
+                auto const permitted = is_sequential(config)
+                    && visit_continuous_wire_conversion(*from, *to, [&]<class Source, class Target> {
+                        return ContinuousValueType<Target>::allows_wire_conversion(
+                            std::type_identity<Source>{}, sequential_input_metadata<Target>(
+                                sequential_input_properties(config)));
+                    });
+                if (!permitted)
+                    return std::unexpected(describe_wire(wire)
+                        + " has incompatible continuous value-type domains "
+                        + describe(domain(output(wire))) + " and " + describe(domain(input(wire)))
+                        + " and no permitted conversion");
+            }
+            wire_conversions_.push_back({wire.index, *from, *to});
         }
         for (auto const& connection : graph_.connections.configured_event_connections()) {
             for (auto const& source : connection.sources) {
@@ -1165,7 +1244,7 @@ public:
     PortRealizationSolver(ConfiguredGraph const& graph, std::size_t kernel_block_size)
         : graph_(graph), kernel_block_size_(kernel_block_size), takeovers_(graph) {}
 
-    [[nodiscard]] std::expected<ResolvedPortRealization, std::string> solve()
+    [[nodiscard]] std::expected<ResolvedGraphPorts, std::string> solve()
     {
         if (auto result = initialize(); !result) return std::unexpected(std::move(result.error()));
         if (auto result = apply_authored_constraints(); !result) return std::unexpected(std::move(result.error()));
@@ -1197,7 +1276,7 @@ public:
             for (auto const& variables : bundles_[bundle].event_outputs)
                 resolved[bundle].event_outputs.push_back(resolve_event(variables));
         }
-        return ResolvedPortRealization(std::move(resolved));
+        return ResolvedGraphPorts{ResolvedPortRealization(std::move(resolved)), std::move(wire_conversions_)};
     }
 };
 
@@ -1242,10 +1321,17 @@ PortPace ResolvedPortRealization::execution_rate(NodeBundleHandle bundle) const
     return bundles_[bundle].execution_rate;
 }
 
+std::expected<ResolvedGraphPorts, std::string>
+resolve_graph_ports(ConfiguredGraph const& graph, std::size_t kernel_block_size)
+{
+    return detail::PortRealizationSolver(graph, kernel_block_size).solve();
+}
+
 std::expected<ResolvedPortRealization, std::string>
 resolve_port_realization(ConfiguredGraph const& graph, std::size_t kernel_block_size)
 {
-    return detail::PortRealizationSolver(graph, kernel_block_size).solve();
+    return resolve_graph_ports(graph, kernel_block_size).transform(
+        [](auto&& result) { return std::move(result.ports); });
 }
 
 } // namespace iv::graph_jit

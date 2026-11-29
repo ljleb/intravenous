@@ -2154,7 +2154,10 @@ GraphExecutor::evaluate_generation(
         // retry cannot accidentally absorb later realtime publications.
         return result;
     }
-    if (result->published_data)
+    // Extending the cache changes the storage revision without changing the
+    // values of existing observation windows. Only recordings and graph
+    // reconciliation can invalidate those windows.
+    if (result->published_data && (background.has_selected_inputs() || background.reconciliation_required))
         execution_data_version_.store(result->published_data->revision, std::memory_order_release);
     auto complete_deferred_inputs = [&] {
         if (!request_queue) return;
@@ -2310,6 +2313,11 @@ GraphExecutor::BackgroundExecutor::prepare_playback(ExecutionGeneration& target)
             background.discard_empty_selection();
             return BackgroundEvaluationResult{};
         }
+        // A deferred tap request can wake the worker every block. Keep the
+        // existing playback reserve until it reaches the refill threshold,
+        // even when this transaction needs to prepare new tap positions.
+        if (!background.explicit_playback_demand && !background.tick_materialization_required)
+            background.tick_materialization_demand = background.materialized_tick_coverage;
         auto const private_preparation = prepare_before_activation(*target.graph)
             && target.activation.load(std::memory_order_acquire) != ExecutionGeneration::Activation::active;
         auto result = owner_.evaluate_generation(target, true, private_preparation);
@@ -3461,7 +3469,6 @@ void GraphExecutor::BackgroundExecutor::process_window(
                 auto snapshot = reader.pin();
                 auto const version = snapshot->version();
                 result.semantic_version = version.semantic;
-                result.data_version = version.revision;
                 result.execution_generation = graph.project_generation;
                 result.sample_rate = graph.specialization.sample_rate;
                 auto const type = plan.storage.ports[*storage].event_type;
@@ -3519,7 +3526,6 @@ void GraphExecutor::BackgroundExecutor::process_window(
             auto reader = owner_.persisted_data_.register_reader();
             auto const version = reader.pin()->version();
             result.semantic_version = version.semantic;
-            result.data_version = version.revision;
             result.status = ObservationWindowResult::Status::ready;
             query.complete.store(true, std::memory_order_release);
             return;
@@ -3600,7 +3606,6 @@ void GraphExecutor::BackgroundExecutor::process_window(
                     if (!selected.reuse.windows.empty() && version != selected.reuse_version)
                         throw std::runtime_error("observation snapshot changed during sample reuse");
                     result.semantic_version = version.semantic;
-                    result.data_version = version.revision;
                     if (!selected.output_sources.empty()) {
                         project_summed_observation_window(selected.query, selected.output_sources,
                             selected.window, selected.positions, plan, prepared, storage);
@@ -3659,7 +3664,7 @@ void GraphExecutor::BackgroundExecutor::process_window(
                     for (auto const* previous : selected.previous) {
                         if (previous->result.execution_generation == selected.query.result.execution_generation
                             && previous->result.semantic_version == version.semantic
-                            && previous->result.data_version == version.revision)
+                            && previous->result.data_version == selected.query.result.data_version)
                             selected.reuse.windows.emplace_back(previous->positions, previous->result.regions);
                     }
                     selected.reuse_version = version;

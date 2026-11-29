@@ -485,8 +485,8 @@ class GraphExecutor {
     // Compatible generations will rebind their persisted ports into this one
     // canonical sample/event authority rather than migrate record ownership.
     PersistedDataStore persisted_data_{};
-    // Window queries can publish reusable cache data. Only execution
-    // publications invalidate already sampled windows.
+    // Storage revision of the latest publication that changed observable
+    // data. Extending the cache does not invalidate sampled windows.
     std::atomic<std::uint64_t> execution_data_version_{0};
     // Background publication authority for Tick-visible derived/ephemeral
     // storage. Realtime never pins this store independently.

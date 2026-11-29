@@ -71,11 +71,13 @@ IV_NODE("builtin.system_audio_input", iv::SystemAudioInput, "System Audio Input"
 IV_NODE("builtin.system_audio_output", iv::SystemAudioOutput, "System Audio Output", iv::tags(iv::tag::device, iv::tag::output));
 IV_NODE("builtin.sampler", iv::Sampler, "Sampler");
 IV_NODE("builtin.transport_position", iv::TransportPosition, "Transport Position");
+IV_NODE("builtin.sample_to_position", iv::SampleToPosition, "Sample to Position");
 
 namespace {
 void linear_resampler(iv::GraphBuilder& graph)
 {
-    auto const position = graph.input<iv::FractionalGlobalIndex>("position", "Position");
+    auto const position = graph.input<iv::FractionalGlobalIndex>("position", "Position",
+        {.accept_sample_positions = true});
     auto const source = graph.input<iv::Sample>("source", "Source", iv::InputAccess::coverage);
     auto const resampler = iv::details::configure_concrete_node<iv::LinearResampler>(graph);
     resampler.connect_input("position", position);
@@ -85,7 +87,8 @@ void linear_resampler(iv::GraphBuilder& graph)
 
 void stereo_linear_resampler(iv::GraphBuilder& graph)
 {
-    auto const position = graph.input<iv::FractionalGlobalIndex>("position", "Position");
+    auto const position = graph.input<iv::FractionalGlobalIndex>("position", "Position",
+        {.accept_sample_positions = true});
     auto const source = graph.input<iv::stereo>("source", "Source", iv::InputAccess::coverage);
     auto const left = iv::details::configure_concrete_node<iv::LinearResampler>(graph);
     auto const right = iv::details::configure_concrete_node<iv::LinearResampler>(graph);

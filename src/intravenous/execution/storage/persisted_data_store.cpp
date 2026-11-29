@@ -1812,11 +1812,13 @@ PersistedSampleRegion replace_tock_region(PersistedOutputHandle output, GlobalIn
     auto const page = allocator->page_size();
     auto const preferred = std::min<std::size_t>(allocator->limits().max_contiguous_mapping_bytes, 1024 * 1024) / page * page;
     auto const frame_bytes = buffered_bytes_per_frame(layout, geometry);
-    auto chunk_frames = preferred / frame_bytes;
+    auto const chunk_frames = preferred / frame_bytes;
     if (!chunk_frames && !valid.empty()) throw std::length_error("buffered view limit cannot fit one frame");
     auto const step = page / std::gcd(page, layout.sample_layout == SampleStreamLayout::planar
         ? geometry.value_size_bytes : frame_bytes);
-    if (chunk_frames >= step) chunk_frames = chunk_frames / step * step;
+    auto const max_aligned_steps = std::bit_floor(chunk_frames / step);
+    auto const contiguous = merged.size() == 1 && merged.front().first == 0
+        && merged.front().second == logical.extent && logical.extent <= chunk_frames;
     struct PriorView {
         std::pair<std::uint64_t, std::uint64_t> key;
         PersistedSampleRegion const* view;
@@ -1832,7 +1834,21 @@ PersistedSampleRegion replace_tock_region(PersistedOutputHandle output, GlobalIn
     }
     std::vector<PersistedSampleRegion> windows;
     for (auto [begin, end] : merged) while (begin < end) {
-        auto const count = std::min<std::uint64_t>(end - begin, chunk_frames - begin % chunk_frames);
+        auto count = std::min<std::uint64_t>(end - begin,
+            max_aligned_steps == 0 ? chunk_frames - begin % chunk_frames : chunk_frames);
+        if (!contiguous && max_aligned_steps != 0) {
+            // A growing Region leaves the completed prefix mapped. Finish a
+            // partial page on its own and combine aligned runs geometrically,
+            // so advancing within a page never remaps the preceding pages.
+            if (auto const partial = begin % step; partial != 0) {
+                count = std::min<std::uint64_t>(count, step - partial);
+            } else if (count >= step) {
+                auto steps = std::min<std::uint64_t>(max_aligned_steps, std::bit_floor(count / step));
+                if (auto const start_step = begin / step; start_step != 0)
+                    steps = std::min(steps, std::uint64_t{1} << std::countr_zero(start_step));
+                count = steps * step;
+            }
+        }
         GlobalIndexRange range{logical.begin.advanced_by(begin), count};
         std::pair<std::uint64_t, std::uint64_t> const key{begin, count};
         auto const cached = std::ranges::lower_bound(prior_views, key, {}, &PriorView::key);
