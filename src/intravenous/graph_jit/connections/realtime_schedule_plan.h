@@ -39,8 +39,15 @@ struct SccRegionPlan {
     std::size_t scc_feedback_latency = 0;
 };
 
-struct SchedulePlan {
-    std::vector<SccRegionPlan> regions{};
+struct ConnectionLiveIntervalPlan {
+    // Positions in TickCallbackOrder's flattened concrete-node order. Boundary
+    // ingress is represented by 0; boundary egress by execution_count.
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    bool crosses_kernel_invocations = false;
+};
+
+struct TickCallbackOrder {
     std::vector<std::size_t> region_order{};
     // Each entry is one snapshot of mutually ready SCC regions. A multi-entry
     // group contains either compatible acyclic one-node regions or compatible
@@ -52,17 +59,38 @@ struct SchedulePlan {
     // Finish the early groups before starting the foreground groups.
     std::size_t early_ready_groups = 0;
     std::size_t early_execution_steps = 0;
-    // Entry positions correspond to configured NodeBundleHandle values.
-    // Boundary/non-concrete bundles have no region.
-    std::vector<std::optional<std::size_t>> bundle_to_region{};
     // Entry positions correspond to configured NodeBundleHandle values. Values
     // are positions in the flattened provisional execution schedule. For a
     // batched cyclic group, positions are phase-major across its regions.
     std::vector<std::optional<std::size_t>> bundle_execution_position{};
+    std::size_t execution_step_count = 0;
+    // Indexed by the corresponding producer group in ConnectionAnalysisPlan.
+    // Filled for storage planning after batch preflight.
+    std::vector<ConnectionLiveIntervalPlan> sample_producer_lifetimes{};
+    std::vector<ConnectionLiveIntervalPlan> event_producer_lifetimes{};
+};
+
+struct TickRegionTopology {
+    std::vector<SccRegionPlan> regions{};
+    // Deduplicated Tick dependencies between regions. Batch admission can
+    // change their order without rebuilding this adjacency.
+    std::vector<std::vector<std::size_t>> region_successors{};
+    // Entry positions correspond to configured NodeBundleHandle values.
+    // Boundary/non-concrete bundles have no region.
+    std::vector<std::optional<std::size_t>> bundle_to_region{};
     // Entry positions correspond to configured NodeBundleHandle values. A set
     // entry means planning proved that the node's Tick result is immutable and
     // omitted its callback before constructing the schedule.
     std::vector<std::uint8_t> callback_elided{};
+};
+
+std::expected<TickCallbackOrder, std::string> plan_tick_callback_order(
+    TickRegionTopology const& topology,
+    std::span<std::size_t const> callback_batch_classes);
+
+struct SchedulePlan {
+    TickRegionTopology topology{};
+    TickCallbackOrder callback_order{};
 
     // Raw outputs crossing from an early SCC to a foreground consumer.
     // One entry per source even when several connections read that source.

@@ -1,6 +1,6 @@
 #include <intravenous/graph_jit/realtime_port_state_transition.h>
-#include <intravenous/graph_jit/event_conversion_runtime.h>
-#include <intravenous/graph_jit/event_retention_runtime.h>
+#include <intravenous/graph/builder/event_conversion_runtime.h>
+#include <intravenous/graph/builder/event_retention_runtime.h>
 #include <intravenous/graph_jit/sample_feedback_queue.h>
 
 #include <gtest/gtest.h>
@@ -1643,7 +1643,7 @@ TEST(RealtimePortStateTransition, ExecutesDirectEventRingTransferAtCutover)
 
 TEST(
     RealtimePortStateTransition,
-    CombinesCompactEventRolesIntoOneSteadySequenceAtCutover)
+    MergesInterleavedEventTransfersAcrossTheTimelineSeam)
 {
     constexpr std::size_t count_offset = 0;
     constexpr std::size_t initialized_offset = sizeof(std::size_t);
@@ -1655,7 +1655,9 @@ TEST(
     constexpr std::size_t storage_size =
         source_indices_offset + capacity * sizeof(std::size_t);
     std::vector<std::byte> previous(storage_size);
-    std::vector<std::byte> current(storage_size);
+    std::vector<std::byte> current(2 * storage_size);
+    std::memcpy(current.data() + count_offset, &capacity, sizeof(capacity));
+    std::memcpy(current.data() + storage_size + count_offset, &capacity, sizeof(capacity));
     std::size_t const source_count = 3;
     std::memcpy(
         previous.data() + count_offset,
@@ -1690,49 +1692,47 @@ TEST(
         .source_indices_relative_offset = source_indices_offset,
         .node_storage_offset = 0,
     };
+    auto other_target = view;
+    other_target.node_storage_offset = storage_size;
+    auto const later = iv::graph_jit::EventRealtimePortStateTransfer{
+        .source_access = iv::graph_jit::EventRealtimePortStateAccess::direct,
+        .source_storage = view,
+        .target_storage = view,
+        .target_index = 0,
+        .target_begin = 0,
+        .target_end = 8,
+        .inherited_begin = 0,
+        .inherited_end = 8,
+    };
+    auto other = later;
+    other.transition_index = 1;
+    other.target_storage = other_target;
+    auto earlier = later;
+    earlier.transition_index = 2;
+    earlier.target_index = 1;
+    earlier.target_begin = -8;
+    earlier.target_end = 0;
+    earlier.inherited_begin = -8;
+    earlier.inherited_end = 0;
+
+    // The second destination interrupts the first destination's transfers.
+    // The later window arrives first, while the earliest timestamp belongs
+    // to the last transfer and precedes the wrap through zero.
     iv::graph_jit::RealtimePortStateTransitionPlan plan{
-        .event_states = {
-            {.inherited_state_realization =
-                 iv::graph_jit::InheritedRealtimePortStateRealization::
-                     transfer_to_steady_storage},
-            {.inherited_state_realization =
-                 iv::graph_jit::InheritedRealtimePortStateRealization::
-                     transfer_to_steady_storage},
-        },
-        .event_transfers = {
-            {
-                .transition_index = 0,
-                .source_access =
-                    iv::graph_jit::EventRealtimePortStateAccess::direct,
-                .source_storage = view,
-                .target_storage = view,
-                .target_index = 1,
-                .target_begin = -8,
-                .target_end = 0,
-                .inherited_begin = -8,
-                .inherited_end = 0,
-            },
-            {
-                .transition_index = 1,
-                .source_access =
-                    iv::graph_jit::EventRealtimePortStateAccess::direct,
-                .source_storage = view,
-                .target_storage = view,
-                .target_index = 0,
-                .target_begin = 0,
-                .target_end = 8,
-                .inherited_begin = 0,
-                .inherited_end = 8,
-            },
-        },
+        .event_states = std::vector<iv::graph_jit::RealtimePortStateTransition>(3, {
+            .inherited_state_realization = iv::graph_jit::InheritedRealtimePortStateRealization::
+                transfer_to_steady_storage,
+        }),
+        .event_transfers = {later, other, earlier},
     };
 
     auto prepared = iv::graph_jit::prepare_realtime_port_state_transfers(
         plan, previous, current);
     ASSERT_TRUE(prepared.has_value())
         << (prepared ? std::string{} : prepared.error());
+    auto const cutover = global_index(4);
     iv::graph_jit::execute_realtime_port_state_transfers(
-        *prepared, previous, current, global_index(1008));
+        *prepared, previous, current, cutover);
 
     std::size_t target_count = 0;
     std::memcpy(
@@ -1746,7 +1746,7 @@ TEST(
             &event,
             current.data() + events_offset + index * sizeof(event),
             sizeof(event));
-        EXPECT_EQ(event.time, global_index(1000 + index * 4));
+        EXPECT_EQ(event.time, cutover.shifted_by(-8).advanced_by(index * 4));
     }
     for (std::size_t index = 0; index < target_count; ++index) {
         std::size_t source_index = 0;
@@ -1763,7 +1763,13 @@ TEST(
         &target_expected,
         current.data() + expected_offset,
         sizeof(target_expected));
-    EXPECT_EQ(target_expected, global_index(1008));
+    EXPECT_EQ(target_expected, cutover);
+
+    std::memcpy(&target_count, current.data() + storage_size + count_offset, sizeof(target_count));
+    EXPECT_EQ(target_count, 1u);
+    iv::TimedEvent other_event{};
+    std::memcpy(&other_event, current.data() + storage_size + events_offset, sizeof(other_event));
+    EXPECT_EQ(other_event.time, cutover);
 }
 
 TEST(EventSequentialRetention, RebasesOnlyLiveRingEventsAcrossSeek)

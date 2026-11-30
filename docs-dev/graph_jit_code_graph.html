@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GraphJit code graph</title>
+<style>
+  :root { color-scheme: dark; font: 15px system-ui, sans-serif; color: #e7edf4; background: #11151b; }
+  body { margin: 0; }
+  header { position: sticky; top: 0; padding: 14px 18px; border-bottom: 1px solid #394857; background: #181f29; z-index: 1; }
+  h1 { margin: 0 0 8px; font-size: 19px; }
+  .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px; }
+  label { white-space: nowrap; }
+  select, button { font: inherit; color: inherit; background: #232c39; border: 1px solid #62758a; border-radius: 4px; padding: 3px 7px; }
+  select:hover, button:hover { border-color: #a5b5c7; }
+  input[type=checkbox] { accent-color: #b9c5d4; }
+  .data { color: #ff667f; }
+  .dependency { color: #b9c5d4; }
+  .control { color: #f5ce5b; }
+  #status, #selection, #copy-status { margin: 8px 0 0; font-size: 13px; color: #adbac9; }
+  #selection { padding: 0; list-style: none; }
+  #selection:empty, #copy-status:empty { display: none; }
+  #source-path { min-width: min(60ch, 100%); color: inherit; background: #232c39; border: 1px solid #8293a7; font: inherit; }
+  #selection li { margin: 3px 0; }
+  #viewport { overflow: auto; height: calc(100dvh - var(--header-height, 110px)); }
+  #graph { padding: 12px; width: max-content; }
+  #graph svg { display: block; max-width: none; }
+  g[data-node], g[data-bundle] { cursor: pointer; }
+  g[data-node]:is(:hover,:focus-visible) rect { stroke: #e7edf4; }
+  g[data-bundle]:is(:hover,:focus-visible,.selected) .bundle-hit { stroke: #334359; }
+  g[data-bundle] path:not(.bundle-hit) { pointer-events: none; }
+</style>
+<header>
+  <h1>GraphJit code graph</h1>
+  <div class="controls">
+    <label class="data"><input type="checkbox" value="data" checked> Data</label>
+    <label class="dependency"><input type="checkbox" value="ref" checked> Dependencies</label>
+    <label class="control"><input type="checkbox" value="runs" checked> Control</label>
+    <label>Focus <select id="focus"><option value="">All sections</option></select></label>
+    <button type="button" id="fit">Fit to width</button>
+    <button type="button" id="actual">Actual size</button>
+  </div>
+  <p id="status" aria-live="polite"></p>
+  <ul id="selection" aria-live="polite"></ul>
+  <p id="copy-status" role="status"></p>
+  <input id="source-path" type="text" aria-label="Source path for VS Code Quick Open" readonly hidden>
+</header>
+<main id="viewport"><div id="graph"></div></main>
+<script>
+const colors = { data: "#ff667f", ref: "#b9c5d4", runs: "#f5ce5b" };
+const kinds = { data: "Data", ref: "Dependency", runs: "Control" };
+const svgEscape = value => String(value).replace(/[&<>"']/g, c => (
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]
+));
+
+function dependencyDepth(nodes, edges) {
+  const depth = Object.fromEntries(nodes.map(node => [node.id, 0]));
+  const incoming = new Map(nodes.map(node => [node.id, 0]));
+  const targets = new Map(nodes.map(node => [node.id, []]));
+  for (const { from, to, kind } of edges) {
+    if (kind !== "ref") continue;
+    targets.get(from).push(to);
+    incoming.set(to, incoming.get(to) + 1);
+  }
+  const ready = nodes.map(node => node.id).filter(id => incoming.get(id) === 0);
+  for (const id of ready) {
+    for (const target of targets.get(id)) {
+      depth[target] = Math.max(depth[target], depth[id] + 1);
+      incoming.set(target, incoming.get(target) - 1);
+      if (incoming.get(target) === 0) ready.push(target);
+    }
+  }
+  if (ready.length !== nodes.length) throw new Error("The dependency graph has a cycle.");
+  return depth;
+}
+
+function roundedPath(points) {
+  let d = "M" + points[0].join(",");
+  for (let index = 1; index + 1 < points.length; ++index) {
+    const before = points[index - 1];
+    const corner = points[index];
+    const after = points[index + 1];
+    const radius = Math.min(12, Math.hypot(corner[0] - before[0], corner[1] - before[1]) / 2,
+      Math.hypot(after[0] - corner[0], after[1] - corner[1]) / 2);
+    if (!radius) continue;
+    const near = point => {
+      const dx = point[0] - corner[0], dy = point[1] - corner[1];
+      const length = Math.hypot(dx, dy);
+      return [Math.round(corner[0] + radius * dx / length), Math.round(corner[1] + radius * dy / length)];
+    };
+    d += " L" + near(before).join(",") + " Q" + corner.join(",") + " " + near(after).join(",");
+  }
+  return d + " L" + points.at(-1).join(",");
+}
+
+function offsetRoute(points, offset) {
+  const signNormal = (a, b) => [Math.sign(a[1] - b[1]), Math.sign(b[0] - a[0])];
+  return points.map((point, index) => {
+    const incoming = index > 0 ? signNormal(points[index - 1], point) : null;
+    const outgoing = index + 1 < points.length ? signNormal(point, points[index + 1]) : null;
+    const normal = [
+      (incoming?.[0] || outgoing?.[0] || 0),
+      (incoming?.[1] || outgoing?.[1] || 0)
+    ];
+    return [point[0] + normal[0] * offset, point[1] + normal[1] * offset];
+  });
+}
+
+function graphLayout(nodes, edges, depth, focus) {
+  const visible = focus ? new Set([focus]) : new Set(nodes.map(node => node.id));
+  const pairs = new Map();
+  for (const edge of edges) {
+    if (focus && ![edge.from, edge.to].includes(focus)) continue;
+    visible.add(edge.from);
+    visible.add(edge.to);
+    const key = [edge.from, edge.to].sort().join("-");
+    if (!pairs.has(key)) pairs.set(key, { key, ends: [edge.from, edge.to], edges: [] });
+    pairs.get(key).edges.push(edge);
+  }
+
+  const columns = new Map();
+  for (const node of nodes) {
+    if (!visible.has(node.id)) continue;
+    const rank = depth[node.id];
+    if (!columns.has(rank)) columns.set(rank, []);
+    columns.get(rank).push(node);
+  }
+  const ranks = [...columns.keys()].sort((a, b) => a - b);
+  const columnsById = new Map([...visible].map(id => [id, ranks.indexOf(depth[id])]));
+  const long = [...pairs.values()].filter(({ ends: [a, b] }) =>
+    Math.abs(columnsById.get(a) - columnsById.get(b)) > 1);
+  const boxWidth = 184, boxHeight = 58, columnStep = 312, rowStep = 120;
+  const rowCount = Math.max(...[...columns.values()].map(column => column.length));
+  const upperTracks = [], lowerTracks = [];
+  const trackSpacing = 19;
+  const padding = 65;
+  const positions = new Map();
+
+  // Place each section within its dependency column, aligned with its consumers.
+  const parentPositions = new Map();
+  for (const { from, to, kind } of edges) {
+    if (kind !== "ref" || !visible.has(from) || !visible.has(to)) continue;
+    if (!parentPositions.has(to)) parentPositions.set(to, []);
+    parentPositions.get(to).push(from);
+  }
+  for (const [columnIndex, rank] of ranks.entries()) {
+    const column = columns.get(rank);
+    const meanParent = node => {
+      const parents = parentPositions.get(node.id) || [];
+      return parents.length ? parents.reduce((sum, id) => sum + positions.get(id).y, 0) / parents.length
+        : (rowCount - 1) * rowStep / 2;
+    };
+    column.sort((a, b) => meanParent(a) - meanParent(b));
+    column.forEach((node, index) => positions.set(node.id, {
+      ...node, rank, columnIndex, x: 34 + columnIndex * columnStep,
+      y: Math.round((rowCount - column.length) * rowStep / 2 + index * rowStep),
+      left: [], right: []
+    }));
+  }
+
+  function freeTrack(tracks, start, end) {
+    const index = tracks.findIndex(track => track.every(interval => end < interval[0] || start > interval[1]));
+    return index === -1 ? tracks.length : index;
+  }
+  for (const bundle of long.sort((a, b) => {
+    const span = pair => Math.abs(columnsById.get(pair.ends[0]) - columnsById.get(pair.ends[1]));
+    return span(b) - span(a);
+  })) {
+    const [a, b] = bundle.ends.map(id => positions.get(id)).sort((x, y) => x.columnIndex - y.columnIndex);
+    const center = (rowCount - 1) * rowStep;
+    const top = freeTrack(upperTracks, a.columnIndex, b.columnIndex);
+    const bottom = freeTrack(lowerTracks, a.columnIndex, b.columnIndex);
+    const useTop = a.y + b.y + 2 * top * trackSpacing <= 2 * center - a.y - b.y + 2 * bottom * trackSpacing;
+    const tracks = useTop ? upperTracks : lowerTracks;
+    const index = useTop ? top : bottom;
+    if (index === tracks.length) tracks.push([]);
+    tracks[index].push([a.columnIndex, b.columnIndex]);
+    bundle.trackY = useTop ? -48 - index * trackSpacing : center + 48 + index * trackSpacing;
+  }
+
+  for (const bundle of pairs.values()) {
+    const [a, b] = bundle.ends.map(id => positions.get(id)).sort((x, y) => x.columnIndex - y.columnIndex || x.y - y.y);
+    const sameColumn = a.columnIndex === b.columnIndex;
+    bundle.a = a;
+    bundle.b = b;
+    bundle.sameColumn = sameColumn;
+    a.right.push({ bundle, otherY: b.y, key: "fromPort" });
+    b[sameColumn ? "right" : "left"].push({ bundle, otherY: a.y, key: "toPort" });
+  }
+  for (const node of positions.values()) {
+    for (const ports of [node.left, node.right]) {
+      ports.sort((a, b) => (a.bundle.trackY ?? a.otherY) - (b.bundle.trackY ?? b.otherY));
+      ports.forEach(({ bundle, key }, index) => {
+        const offset = ports.length === 1 ? 0 : Math.round(-19 + 38 * index / (ports.length - 1));
+        bundle[key] = { y: node.y + offset, rail: 14 + index * 5 };
+      });
+    }
+  }
+
+  for (const bundle of pairs.values()) {
+    const { a, b, fromPort, toPort } = bundle;
+    const x1 = a.x + boxWidth, y1 = fromPort.y;
+    const x2 = bundle.sameColumn ? b.x + boxWidth : b.x, y2 = toPort.y;
+    if (bundle.sameColumn) {
+      const rail = x1 + 30 + Math.max(fromPort.rail, toPort.rail);
+      bundle.points = [[x1, y1], [rail, y1], [rail, y2], [x2, y2]];
+    } else if (bundle.trackY !== undefined) {
+      const rail1 = x1 + fromPort.rail;
+      const rail2 = x2 - toPort.rail;
+      bundle.points = [[x1, y1], [rail1, y1], [rail1, bundle.trackY],
+        [rail2, bundle.trackY], [rail2, y2], [x2, y2]];
+    } else {
+      const bend = (x2 - x1) * .54;
+      bundle.path = `M${x1},${y1} C${x1 + bend},${y1} ${x2 - bend},${y2} ${x2},${y2}`;
+    }
+  }
+  for (const bundle of pairs.values()) if (bundle.points) bundle.path = roundedPath(bundle.points);
+  const xLast = 34 + (ranks.length - 1) * columnStep;
+  const minY = -(upperTracks.length * trackSpacing + padding);
+  const maxY = (rowCount - 1) * rowStep + lowerTracks.length * trackSpacing + padding;
+  return { positions, bundles: [...pairs.values()], ranks, boxWidth, boxHeight, columnStep,
+    minY, width: xLast + boxWidth + 90, height: maxY - minY };
+}
+
+function renderGraph(layout, enabled, options = {}) {
+  const { positions, bundles, ranks, boxWidth, boxHeight, columnStep, minY, width, height } = layout;
+  const output = [
+    `<svg xmlns="http://www.w3.org/2000/svg" role="${options.interactive ? "group" : "img"}" aria-label="GraphJit internals ordered by dependency depth" viewBox="0 ${minY} ${width} ${height}">`,
+    `<rect x="0" y="${minY}" width="${width}" height="${height}" fill="#11151b"/>`, "<defs>",
+  ];
+  for (const [kind, color] of Object.entries(colors)) {
+    output.push(`<marker id="arrow-${kind}" markerWidth="6" markerHeight="6" refX="5.8" refY="3" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L6 3 L0 6 Z" fill="${color}"/></marker>`);
+  }
+  output.push("</defs>", '<g font-family="system-ui, sans-serif">');
+  for (const [column, rank] of ranks.entries()) {
+    const center = 34 + column * columnStep + boxWidth / 2;
+    output.push(`<text x="${center}" y="${minY+22}" text-anchor="middle" font-size="12" fill="#a9b5c4">Depth ${rank}</text>`);
+  }
+  let arrowCount = 0;
+  for (const bundle of bundles) {
+    const lines = bundle.edges.filter(edge => enabled.has(edge.kind));
+    if (!lines.length) continue;
+    arrowCount += lines.length;
+    lines.sort((a, b) => ["ref", "runs", "data"].indexOf(a.kind) - ["ref", "runs", "data"].indexOf(b.kind));
+    const label = lines.map(edge => `${kinds[edge.kind]}: ${positions.get(edge.from).name} → ${positions.get(edge.to).name}${edge.label ? " (" + edge.label + ")" : ""}`).join("\n");
+    const interaction = options.interactive ? ' tabindex="0" role="button"' : "";
+    output.push(`<g class="bundle" data-bundle="${bundle.key}"${interaction} aria-label="${svgEscape(label)}"><title>${svgEscape(label)}</title>`,
+      `<path d="${bundle.path}" fill="none" stroke="transparent" stroke-width="19" class="bundle-hit"/>`);
+    for (const [index, edge] of lines.entries()) {
+      const offset = (index - (lines.length - 1) / 2) * 4.5;
+      const path = bundle.points ? roundedPath(offsetRoute(bundle.points, offset)) : bundle.path;
+      const transform = bundle.points ? "" : ` transform="translate(0,${offset})"`;
+      // Reverse-pointing arrows share the curve. Their marker sits at its start.
+      const marker = edge.from === bundle.a.id ? "marker-end" : "marker-start";
+      const dash = edge.kind === "runs" ? ' stroke-dasharray="5 3"' : "";
+      output.push(`<path d="${path}"${transform} fill="none" stroke="${colors[edge.kind]}" stroke-width="1.65"${dash} ${marker}="url(#arrow-${edge.kind})"/>`);
+    }
+    output.push("</g>");
+  }
+  for (const node of positions.values()) {
+    const words = node.name.split(" "), lines = [""];
+    for (const word of words) {
+      if (lines.at(-1).length + word.length > 25) lines.push(word);
+      else lines[lines.length - 1] += (lines.at(-1) ? " " : "") + word;
+    }
+    const stroke = node.id === options.focus ? "#d7e1ec" : "#718299";
+    const interaction = options.interactive ? ' tabindex="0" role="button"' : "";
+    output.push(`<g class="node" data-node="${node.id}"${interaction} aria-label="${svgEscape("Copy source for " + node.name)}"><title>${svgEscape(node.symbol + "\n" + sourcePath + ":" + node.line)}</title>`,
+      `<rect x="${node.x}" y="${node.y-boxHeight/2}" width="${boxWidth}" height="${boxHeight}" rx="5" fill="#232c39" stroke="${stroke}"/>`);
+    lines.forEach((line, index) => output.push(
+      `<text x="${node.x+boxWidth/2}" y="${node.y + (index - (lines.length-1)/2)*15 + 4}" text-anchor="middle" font-size="12" fill="#e7edf4">${svgEscape(line)}</text>`));
+    output.push("</g>");
+  }
+  output.push("</g></svg>");
+  return { svg: output.join("\n"), arrowCount };
+}
+
+const { nodes, edges, sourcePath } = {
+  "sourcePath": "src/intravenous/graph_jit/graph_jit.cpp",
+  "nodes": [
+    {"id": "Compile", "name": "GraphJit compilation and publication", "symbol": "GraphJit::Impl::compile_impl", "line": 6294},
+    {"id": "Expand", "name": "Configured graph expansion and bundle identities", "symbol": "expand_compilation_graph", "line": 7219},
+    {"id": "Realize", "name": "Port realization", "symbol": "resolve_graph_ports", "line": 10746},
+    {"id": "Lower", "name": "Lowering coordination", "symbol": "lower_configured_graph_to_llvm", "line": 49831},
+    {"id": "Steady", "name": "Steady host planning", "symbol": "build_lowering_plan", "line": 45684},
+    {"id": "Routes", "name": "Connection semantics", "symbol": "ConnectionTopology::build", "line": 19097},
+    {"id": "Schedule", "name": "Tick schedule and port groups", "symbol": "ConnectionTopology::schedule_tick", "line": 19138},
+    {"id": "Background", "name": "Background storage and invocation planning", "symbol": "plan_background_bindings", "line": 26140},
+    {"id": "Admit", "name": "Tick Sample and Event layout admission", "symbol": "plan_realtime_execution", "line": 45130},
+    {"id": "Declare", "name": "Node declarations and retained-state inventory", "symbol": "plan_declarations", "line": 41943},
+    {"id": "Bind", "name": "Final background callback bindings", "symbol": "bind_background_implementations", "line": 26367},
+    {"id": "Emit", "name": "LLVM project emission", "symbol": "emit_lowering_plan", "line": 49725},
+    {"id": "Compat", "name": "Realtime code compatibility", "symbol": "can_reuse_observation_layout", "line": 61910},
+    {"id": "Cutover", "name": "Cutover planning", "symbol": "plan_realtime_cutover", "line": 49230},
+    {"id": "Match", "name": "Port-state matching and transfer claims", "symbol": "plan_realtime_port_state_transition", "line": 64523},
+    {"id": "Suffix", "name": "Transition storage allocation", "symbol": "realize_realtime_port_state_transition_storage", "line": 65687},
+    {"id": "Rebind", "name": "Cutover Tick bindings", "symbol": "bind_transition_root", "line": 49174},
+    {"id": "Root", "name": "Realtime root construction", "symbol": "build_realtime_root_plan", "line": 54498},
+    {"id": "Specialize", "name": "Native region specialization", "symbol": "RegionSpecializationCompiler", "line": 5411},
+    {"id": "Tick", "name": "Realtime root execution", "symbol": "execute_realtime_root", "line": 58729}
+  ],
+  "edges": [
+    {"id": "data01", "kind": "data", "label": "ConfiguredGraph", "from": "Compile", "to": "Expand"},
+    {"id": "data02", "kind": "data", "label": "Expanded graph", "from": "Expand", "to": "Realize"},
+    {"id": "data03", "kind": "data", "label": "Expanded graph and bundle identities", "from": "Expand", "to": "Routes"},
+    {"id": "data04", "kind": "data", "label": "ResolvedPortRealization", "from": "Realize", "to": "Routes"},
+    {"id": "data05", "kind": "data", "label": "Normalized routes", "from": "Routes", "to": "Schedule"},
+    {"id": "data06", "kind": "data", "label": "ScheduledConnectionAnalysis", "from": "Schedule", "to": "Background"},
+    {"id": "data07", "kind": "data", "label": "Initial Tick order and port groups", "from": "Schedule", "to": "Admit"},
+    {"id": "data08", "kind": "data", "label": "Tick input and capture plans", "from": "Background", "to": "Admit"},
+    {"id": "data09", "kind": "data", "label": "Remaining batch classes on retry", "from": "Admit", "to": "Schedule"},
+    {"id": "data10", "kind": "data", "label": "Accepted Sample and Event plans", "from": "Admit", "to": "Declare"},
+    {"id": "data11", "kind": "data", "label": "BackgroundEvaluationPlan", "from": "Background", "to": "Bind"},
+    {"id": "data12", "kind": "data", "label": "Recording declarations", "from": "Declare", "to": "Bind"},
+    {"id": "data13", "kind": "data", "label": "Event capture capacity", "from": "Admit", "to": "Bind"},
+    {"id": "data14", "kind": "data", "label": "LoweringInput and realized ports", "from": "Compile", "to": "Lower"},
+    {"id": "data15", "kind": "data", "label": "Graph, implementations, and port facts", "from": "Lower", "to": "Steady"},
+    {"id": "data16", "kind": "data", "label": "SteadyLoweringPlan", "from": "Steady", "to": "Lower"},
+    {"id": "data17", "kind": "data", "label": "Successor RealtimeCodeLayout", "from": "Steady", "to": "Compat"},
+    {"id": "data18", "kind": "data", "label": "Reuse decision", "from": "Compat", "to": "Lower"},
+    {"id": "data19", "kind": "data", "label": "Steady plan and NodeLayout", "from": "Steady", "to": "Cutover"},
+    {"id": "data20", "kind": "data", "label": "Predecessor state inventories", "from": "Compile", "to": "Cutover"},
+    {"id": "data21", "kind": "data", "label": "Predecessor and successor state inventories", "from": "Cutover", "to": "Match"},
+    {"id": "data22", "kind": "data", "label": "Matched states and transfer claims", "from": "Match", "to": "Cutover"},
+    {"id": "data23", "kind": "data", "label": "Transfer claims", "from": "Match", "to": "Suffix"},
+    {"id": "data24", "kind": "data", "label": "Suffix region handles and offsets", "from": "Suffix", "to": "Rebind"},
+    {"id": "data25", "kind": "data", "label": "Transition Tick bindings", "from": "Rebind", "to": "Cutover"},
+    {"id": "data26", "kind": "data", "label": "Selected NodeLayout and optional transition", "from": "Cutover", "to": "Emit"},
+    {"id": "data27", "kind": "data", "label": "Final background bindings", "from": "Bind", "to": "Emit"},
+    {"id": "data28", "kind": "data", "label": "Tick lowering and root inputs", "from": "Emit", "to": "Root"},
+    {"id": "data29", "kind": "data", "label": "RealtimeRootPlan", "from": "Root", "to": "Emit"},
+    {"id": "data30", "kind": "data", "label": "Region specialization request", "from": "Root", "to": "Specialize"},
+    {"id": "data31", "kind": "data", "label": "Compiled region code", "from": "Specialize", "to": "Root"},
+    {"id": "data32", "kind": "data", "label": "LoweringOutput", "from": "Emit", "to": "Lower"},
+    {"id": "data33", "kind": "data", "label": "LoweringOutput", "from": "Lower", "to": "Compile"},
+    {"id": "runs01", "kind": "runs", "label": "", "from": "Compile", "to": "Expand"},
+    {"id": "runs02", "kind": "runs", "label": "", "from": "Compile", "to": "Realize"},
+    {"id": "runs03", "kind": "runs", "label": "", "from": "Compile", "to": "Lower"},
+    {"id": "runs04", "kind": "runs", "label": "", "from": "Lower", "to": "Steady"},
+    {"id": "runs05", "kind": "runs", "label": "when checking reuse", "from": "Lower", "to": "Compat"},
+    {"id": "runs06", "kind": "runs", "label": "", "from": "Lower", "to": "Cutover"},
+    {"id": "runs07", "kind": "runs", "label": "", "from": "Lower", "to": "Emit"},
+    {"id": "runs08", "kind": "runs", "label": "", "from": "Steady", "to": "Routes"},
+    {"id": "runs09", "kind": "runs", "label": "", "from": "Steady", "to": "Schedule"},
+    {"id": "runs10", "kind": "runs", "label": "", "from": "Steady", "to": "Background"},
+    {"id": "runs11", "kind": "runs", "label": "", "from": "Steady", "to": "Admit"},
+    {"id": "runs12", "kind": "runs", "label": "", "from": "Steady", "to": "Declare"},
+    {"id": "runs13", "kind": "runs", "label": "", "from": "Steady", "to": "Bind"},
+    {"id": "runs14", "kind": "runs", "label": "when retrying", "from": "Admit", "to": "Schedule"},
+    {"id": "runs15", "kind": "runs", "label": "with a transition input", "from": "Cutover", "to": "Match"},
+    {"id": "runs16", "kind": "runs", "label": "when a suffix is needed", "from": "Cutover", "to": "Suffix"},
+    {"id": "runs17", "kind": "runs", "label": "when a suffix is needed", "from": "Cutover", "to": "Rebind"},
+    {"id": "runs18", "kind": "runs", "label": "repack and check batches", "from": "Rebind", "to": "Admit"},
+    {"id": "runs19", "kind": "runs", "label": "", "from": "Emit", "to": "Root"},
+    {"id": "runs20", "kind": "runs", "label": "eligible steady regions", "from": "Root", "to": "Specialize"},
+    {"id": "ref01", "kind": "ref", "label": "", "from": "Compile", "to": "Expand"},
+    {"id": "ref02", "kind": "ref", "label": "", "from": "Compile", "to": "Realize"},
+    {"id": "ref03", "kind": "ref", "label": "", "from": "Compile", "to": "Lower"},
+    {"id": "ref04", "kind": "ref", "label": "", "from": "Lower", "to": "Steady"},
+    {"id": "ref05", "kind": "ref", "label": "", "from": "Lower", "to": "Compat"},
+    {"id": "ref06", "kind": "ref", "label": "", "from": "Lower", "to": "Cutover"},
+    {"id": "ref07", "kind": "ref", "label": "", "from": "Lower", "to": "Emit"},
+    {"id": "ref08", "kind": "ref", "label": "", "from": "Steady", "to": "Routes"},
+    {"id": "ref09", "kind": "ref", "label": "", "from": "Steady", "to": "Schedule"},
+    {"id": "ref10", "kind": "ref", "label": "", "from": "Steady", "to": "Background"},
+    {"id": "ref11", "kind": "ref", "label": "", "from": "Steady", "to": "Admit"},
+    {"id": "ref12", "kind": "ref", "label": "", "from": "Steady", "to": "Declare"},
+    {"id": "ref13", "kind": "ref", "label": "", "from": "Steady", "to": "Bind"},
+    {"id": "ref14", "kind": "ref", "label": "", "from": "Admit", "to": "Schedule"},
+    {"id": "ref15", "kind": "ref", "label": "", "from": "Cutover", "to": "Match"},
+    {"id": "ref16", "kind": "ref", "label": "", "from": "Cutover", "to": "Suffix"},
+    {"id": "ref17", "kind": "ref", "label": "", "from": "Cutover", "to": "Rebind"},
+    {"id": "ref18", "kind": "ref", "label": "", "from": "Rebind", "to": "Admit"},
+    {"id": "ref19", "kind": "ref", "label": "", "from": "Emit", "to": "Root"},
+    {"id": "ref20", "kind": "ref", "label": "", "from": "Root", "to": "Specialize"},
+    {"id": "ref23", "kind": "ref", "label": "", "from": "Compile", "to": "Tick"},
+    {"id": "ref24", "kind": "ref", "label": "", "from": "Routes", "to": "Realize"},
+    {"id": "ref25", "kind": "ref", "label": "", "from": "Schedule", "to": "Routes"},
+    {"id": "ref26", "kind": "ref", "label": "", "from": "Background", "to": "Schedule"},
+    {"id": "ref27", "kind": "ref", "label": "", "from": "Admit", "to": "Background"},
+    {"id": "ref28", "kind": "ref", "label": "", "from": "Declare", "to": "Admit"},
+    {"id": "ref29", "kind": "ref", "label": "", "from": "Bind", "to": "Background"},
+    {"id": "ref30", "kind": "ref", "label": "", "from": "Bind", "to": "Declare"},
+    {"id": "ref31", "kind": "ref", "label": "", "from": "Bind", "to": "Admit"},
+    {"id": "ref32", "kind": "ref", "label": "", "from": "Compat", "to": "Bind"},
+    {"id": "ref33", "kind": "ref", "label": "", "from": "Compat", "to": "Declare"},
+    {"id": "ref34", "kind": "ref", "label": "", "from": "Match", "to": "Declare"},
+    {"id": "ref35", "kind": "ref", "label": "", "from": "Rebind", "to": "Suffix"},
+    {"id": "ref36", "kind": "ref", "label": "", "from": "Emit", "to": "Bind"},
+    {"id": "ref37", "kind": "ref", "label": "", "from": "Root", "to": "Bind"},
+    {"id": "ref38", "kind": "ref", "label": "", "from": "Root", "to": "Admit"},
+    {"id": "ref39", "kind": "ref", "label": "", "from": "Emit", "to": "Rebind"},
+    {"id": "ref40", "kind": "ref", "label": "", "from": "Tick", "to": "Root"}
+  ]
+};
+const depth = dependencyDepth(nodes, edges);
+const focus = document.getElementById("focus");
+const boxes = [...document.querySelectorAll("input[type=checkbox]")];
+const viewport = document.getElementById("viewport");
+const graph = document.getElementById("graph");
+const status = document.getElementById("status");
+const selection = document.getElementById("selection");
+const copyStatus = document.getElementById("copy-status");
+const sourceField = document.getElementById("source-path");
+const header = document.querySelector("header");
+const params = new URLSearchParams(location.search);
+let fit = !params.has("actual");
+let active;
+let layout;
+let enabled;
+
+for (const node of [...nodes].sort((a,b) => depth[a.id] - depth[b.id])) {
+  focus.add(new Option(node.name, node.id));
+}
+if (params.has("focus")) focus.value = params.get("focus");
+if (params.has("edges")) {
+  const selected = new Set(params.get("edges").split(","));
+  for (const box of boxes) box.checked = selected.has(box.value);
+}
+
+function setWidth() {
+  document.body.style.setProperty("--header-height", header.getBoundingClientRect().height + "px");
+  const svg = graph.querySelector("svg");
+  if (svg) svg.style.width = (fit ? Math.min(layout.width, Math.max(1, viewport.clientWidth - 24)) : layout.width) + "px";
+}
+
+function showSelection() {
+  selection.replaceChildren();
+  for (const item of graph.querySelectorAll(".bundle.selected")) item.classList.remove("selected");
+  const bundle = layout.bundles.find(item => item.key === active);
+  if (bundle) {
+    graph.querySelector('[data-bundle="' + bundle.key + '"]')?.classList.add("selected");
+    for (const edge of bundle.edges.filter(edge => enabled.has(edge.kind))) {
+      const row = document.createElement("li");
+      row.style.color = colors[edge.kind];
+      row.textContent = kinds[edge.kind] + " · " + layout.positions.get(edge.from).name
+        + " → " + layout.positions.get(edge.to).name + (edge.label ? " · " + edge.label : "");
+      selection.append(row);
+    }
+  }
+  setWidth();
+}
+
+function updateGraph() {
+  enabled = new Set(boxes.filter(box => box.checked).map(box => box.value));
+  const { svg, arrowCount } = renderGraph(layout, enabled, { interactive: true, focus: focus.value });
+  graph.innerHTML = svg;
+  status.textContent = layout.positions.size + " sections, " + arrowCount + " arrows · "
+    + "Click a section to copy its source path, or a bundle to see its arrows.";
+  showSelection();
+}
+
+function changeFocus() {
+  active = undefined;
+  layout = graphLayout(nodes, edges, depth, focus.value);
+  updateGraph();
+  viewport.scrollTo(0, 0);
+}
+
+async function copySource(id) {
+  const node = layout.positions.get(id);
+  const location = sourcePath + ":" + node.line;
+  try {
+    await navigator.clipboard.writeText(location);
+  } catch {
+    const previousFocus = document.activeElement;
+    sourceField.value = location;
+    sourceField.hidden = false;
+    sourceField.select();
+    let copied = false;
+    try { copied = document.execCommand("copy"); } catch { /* The selected path is still available. */ }
+    if (!copied) {
+      copyStatus.textContent = "Use Copy to copy the selected path for " + node.symbol + ".";
+      setWidth();
+      return;
+    }
+    previousFocus?.focus();
+  }
+  sourceField.hidden = true;
+  copyStatus.textContent = "Copied " + location + " · " + node.symbol;
+  setWidth();
+}
+
+function selectGraphItem(event) {
+  const item = event.target.closest("g[data-node], g[data-bundle]");
+  if (!item) return;
+  if (item.dataset.node) {
+    void copySource(item.dataset.node);
+  } else {
+    active = active === item.dataset.bundle ? undefined : item.dataset.bundle;
+    showSelection();
+  }
+}
+
+for (const box of boxes) box.addEventListener("change", updateGraph);
+focus.addEventListener("change", changeFocus);
+graph.addEventListener("click", selectGraphItem);
+graph.addEventListener("keydown", event => {
+  if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    selectGraphItem(event);
+  }
+});
+document.getElementById("fit").addEventListener("click", () => { fit = true; setWidth(); });
+document.getElementById("actual").addEventListener("click", () => { fit = false; setWidth(); });
+window.addEventListener("resize", setWidth);
+changeFocus();
+</script>
+</html>

@@ -879,6 +879,8 @@ IV_NODE("iv.test.graph_jit.state_context.temporal_sample_feedback", TemporalSamp
 IV_NODE("iv.test.graph_jit.state_context.revising_sample_feedback", RevisingSampleFeedback, "Revising sample feedback");
 IV_NODE("iv.test.graph_jit.state_context.projected_revising_sample_feedback", ProjectedRevisingSampleFeedback, "Projected revising sample feedback");
 IV_NODE("iv.test.graph_jit.state_context.converted_sample_feedback", ConvertedSampleFeedback, "Converted sample feedback");
+IV_NODE("iv.test.graph_jit.state_context.stereo_feedback_producer", StereoFeedbackProducer, "Stereo feedback producer");
+IV_MODULE("iv.test.graph_jit.state_context.downmixed_sample_feedback", downmixed_sample_feedback_module, "Downmixed sample feedback");
 IV_NODE("iv.test.graph_jit.state_context.mono_interleaved_consumer", MonoInterleavedConsumerProbe, "Mono interleaved consumer");
 IV_NODE("iv.test.graph_jit.state_context.stereo_ramp_source", StereoRampSource, "Stereo ramp source");
 IV_NODE("iv.test.graph_jit.state_context.stereo_planar_consumer", StereoPlanarConsumerProbe, "Stereo planar consumer");

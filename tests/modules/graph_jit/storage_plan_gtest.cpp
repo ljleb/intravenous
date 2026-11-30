@@ -22,23 +22,23 @@ void add_acyclic_test_regions(
     auto& schedule = connections.schedule;
     std::vector<std::pair<std::size_t, iv::NodeBundleHandle>> positioned;
     for (iv::NodeBundleHandle bundle = 0;
-         bundle < schedule.bundle_execution_position.size();
+         bundle < schedule.callback_order.bundle_execution_position.size();
          ++bundle) {
-        if (auto const position = schedule.bundle_execution_position[bundle]) {
+        if (auto const position = schedule.callback_order.bundle_execution_position[bundle]) {
             positioned.emplace_back(*position, bundle);
         }
     }
     std::ranges::sort(positioned);
-    schedule.bundle_to_region.resize(schedule.bundle_execution_position.size());
+    schedule.topology.bundle_to_region.resize(schedule.callback_order.bundle_execution_position.size());
     for (auto const& [position, bundle] : positioned) {
-        auto const region = schedule.regions.size();
-        schedule.regions.push_back(iv::graph_jit::detail::SccRegionPlan{
+        auto const region = schedule.topology.regions.size();
+        schedule.topology.regions.push_back(iv::graph_jit::detail::SccRegionPlan{
             .nodes = {bundle},
             .execution_order = {bundle},
         });
-        schedule.region_order.push_back(region);
-        schedule.ready_groups.push_back({region});
-        schedule.bundle_to_region[bundle] = region;
+        schedule.callback_order.region_order.push_back(region);
+        schedule.callback_order.ready_groups.push_back({region});
+        schedule.topology.bundle_to_region[bundle] = region;
     }
 }
 
@@ -50,7 +50,7 @@ void add_identified_tick_test_nodes(
     std::initializer_list<iv::NodeBundleHandle> bundles)
 {
     for (auto const bundle : bundles) {
-        connections.nodes.push_back(iv::graph_jit::detail::PlannedGraphNode{
+        connections.nodes.append(iv::graph_jit::detail::PlannedGraphNode{
             .bundle = bundle,
             .stable_identity = iv::graph_jit::StableConcreteNodeId{
                 .graph = "test",
@@ -355,26 +355,24 @@ TEST(GraphJitSampleStoragePlan, PacksExactTransientByteRangesAcrossLifetimes)
         .channel_type = iv::ChannelTypeId::stereo,
         .sample_layout = iv::SampleStreamLayout::interleaved,
     };
-    auto group = [](iv::ChannelLayout layout,
-                    std::size_t begin,
-                    std::size_t end) {
-        SampleProducerGroupPlan result;
-        result.canonical_source_layout = layout;
-        result.has_realtime_connections = true;
-        result.live_interval = ConnectionLiveIntervalPlan{
+    ConnectionAnalysisPlan connections;
+    auto append_group = [&](iv::ChannelLayout layout, std::size_t begin, std::size_t end) {
+        SampleProducerGroupPlan group;
+        group.canonical_source_layout = layout;
+        group.has_realtime_connections = true;
+        connections.sample_producer_groups.push_back(std::move(group));
+        connections.schedule.callback_order.sample_producer_lifetimes.push_back({
             .begin = begin,
             .end = end,
-        };
-        return result;
+        });
     };
 
-    ConnectionAnalysisPlan connections;
     // A large early value, followed by two simultaneous half-sized values. The
     // latter should split the dead large range instead of reserving one large
     // historical index plus a second small index.
-    connections.sample_producer_groups.push_back(group(stereo, 0, 0));
-    connections.sample_producer_groups.push_back(group(mono, 1, 2));
-    connections.sample_producer_groups.push_back(group(mono, 1, 2));
+    append_group(stereo, 0, 0);
+    append_group(mono, 1, 2);
+    append_group(mono, 1, 2);
 
     auto storage = build_sample_storage_plan({connections}, 64);
     ASSERT_TRUE(storage.has_value())
@@ -459,9 +457,9 @@ TEST(GraphJitSampleStoragePlan, SharesOneProducerBetweenRealtimeAndReplayConnect
     replay.source_channel_timings[0].delivery = PlannedDeliveryMechanism::replayed_tick_to_random_access;
     replay.source_channel_timings[0].contextually_replayable = true;
     connections.sample_connections.push_back(replay);
-    connections.schedule.bundle_execution_position.resize(4);
-    connections.schedule.bundle_execution_position[1] = 0;
-    connections.schedule.bundle_execution_position[2] = 1;
+    connections.schedule.callback_order.bundle_execution_position.resize(4);
+    connections.schedule.callback_order.bundle_execution_position[1] = 0;
+    connections.schedule.callback_order.bundle_execution_position[2] = 1;
 
     SampleProducerGroupPlan group;
     group.source_port = source_port;
@@ -470,7 +468,7 @@ TEST(GraphJitSampleStoragePlan, SharesOneProducerBetweenRealtimeAndReplayConnect
     group.connection_indices = {0, 1};
     group.has_realtime_connections = true;
     group.has_background_connections = true;
-    group.live_interval = {.begin = 0, .end = 1};
+    connections.schedule.callback_order.sample_producer_lifetimes.push_back({.begin = 0, .end = 1});
     connections.sample_producer_groups.push_back(group);
 
     auto storage = build_sample_storage_plan({connections}, 64);
@@ -518,16 +516,17 @@ TEST(GraphJitSampleStoragePlan, LeavesBackgroundAccessBranchesUnresolved)
     };
     realtime_group.connection_indices = {0};
     realtime_group.has_realtime_connections = true;
-    realtime_group.live_interval = ConnectionLiveIntervalPlan{
+    connections.schedule.callback_order.sample_producer_lifetimes.push_back({
         .begin = 0,
         .end = 1,
-    };
+    });
     connections.sample_producer_groups.push_back(std::move(realtime_group));
 
     SampleProducerGroupPlan background_group;
     background_group.connection_indices = {1};
     background_group.has_background_connections = true;
     connections.sample_producer_groups.push_back(std::move(background_group));
+    connections.schedule.callback_order.sample_producer_lifetimes.emplace_back();
 
     auto storage = build_sample_storage_plan({connections}, 64);
     ASSERT_TRUE(storage.has_value())
@@ -576,20 +575,20 @@ TEST(GraphJitSampleStoragePlan, AliasesLayoutAndMonoToStereoConvertedFanout)
     converted_b.target_port = iv::NodeBundlePortId{4, iv::PortKind::sample, 0};
     connections.sample_connections.push_back(converted_b);
 
-    connections.schedule.bundle_execution_position.resize(5);
-    connections.schedule.bundle_execution_position[1] = 0;
-    connections.schedule.bundle_execution_position[2] = 1;
-    connections.schedule.bundle_execution_position[3] = 2;
-    connections.schedule.bundle_execution_position[4] = 3;
+    connections.schedule.callback_order.bundle_execution_position.resize(5);
+    connections.schedule.callback_order.bundle_execution_position[1] = 0;
+    connections.schedule.callback_order.bundle_execution_position[2] = 1;
+    connections.schedule.callback_order.bundle_execution_position[3] = 2;
+    connections.schedule.callback_order.bundle_execution_position[4] = 3;
 
     SampleProducerGroupPlan group;
     group.canonical_source_layout = mono;
     group.connection_indices = {0, 1, 2};
     group.has_realtime_connections = true;
-    group.live_interval = ConnectionLiveIntervalPlan{
+    connections.schedule.callback_order.sample_producer_lifetimes.push_back({
         .begin = 0,
         .end = 3,
-    };
+    });
     connections.sample_producer_groups.push_back(std::move(group));
 
     auto storage = build_sample_storage_plan({connections}, 64);
@@ -649,15 +648,15 @@ TEST(GraphJitSampleStoragePlan, RealizesCompactPersistentCarryExactly)
         .retained_frames = 7,
         .channel_count = 1,
     };
-    group.live_interval = ConnectionLiveIntervalPlan{
+    connections.schedule.callback_order.sample_producer_lifetimes.push_back({
         .begin = 0,
         .end = 1,
         .crosses_kernel_invocations = true,
-    };
+    });
     connections.sample_producer_groups.push_back(group);
     // The producer's carry runs at its first live position.
-    connections.schedule.bundle_execution_position.resize(1);
-    connections.schedule.bundle_execution_position[0] = 0;
+    connections.schedule.callback_order.bundle_execution_position.resize(1);
+    connections.schedule.callback_order.bundle_execution_position[0] = 0;
     add_acyclic_test_regions(connections);
 
     auto storage = build_sample_storage_plan({connections}, 64);
@@ -714,8 +713,9 @@ TEST(GraphJitSampleStoragePlan,
     using namespace iv::graph_jit::detail;
 
     ConnectionAnalysisPlan connections;
-    connections.nodes.resize(2);
-    connections.schedule.regions = {
+    connections.nodes.append(PlannedGraphNode{.bundle = 0});
+    connections.nodes.append(PlannedGraphNode{.bundle = 1});
+    connections.schedule.topology.regions = {
         SccRegionPlan{
             .nodes = {0},
             .execution_order = {0},
@@ -731,10 +731,10 @@ TEST(GraphJitSampleStoragePlan,
             .scc_feedback_latency = 1,
         },
     };
-    connections.schedule.region_order = {0, 1};
-    connections.schedule.ready_groups = {{0, 1}};
-    connections.schedule.bundle_to_region = {0, 1};
-    connections.schedule.bundle_execution_position = {0, 1};
+    connections.schedule.callback_order.region_order = {0, 1};
+    connections.schedule.callback_order.ready_groups = {{0, 1}};
+    connections.schedule.topology.bundle_to_region = {0, 1};
+    connections.schedule.callback_order.bundle_execution_position = {0, 1};
 
     iv::ChannelLayout const mono{
         .channel_type = iv::ChannelTypeId::mono,
@@ -795,11 +795,11 @@ TEST(GraphJitSampleStoragePlan, RealizesLargeRetentionAsPersistentRing)
         .retained_frames = 5000,
         .channel_count = 1,
     };
-    group.live_interval = ConnectionLiveIntervalPlan{
+    connections.schedule.callback_order.sample_producer_lifetimes.push_back({
         .begin = 0,
         .end = 1,
         .crosses_kernel_invocations = true,
-    };
+    });
     connections.sample_producer_groups.push_back(group);
 
     auto first = build_sample_storage_plan({connections}, 64);
@@ -863,9 +863,9 @@ TEST(GraphJitSampleStoragePlan, RealizesDetachedBranchAsPersistentFeedbackRing)
 
     ConnectionAnalysisPlan connections;
     add_identified_tick_test_nodes(connections, {1, 2});
-    connections.schedule.bundle_execution_position.resize(3);
-    connections.schedule.bundle_execution_position[1] = 0;
-    connections.schedule.bundle_execution_position[2] = 1;
+    connections.schedule.callback_order.bundle_execution_position.resize(3);
+    connections.schedule.callback_order.bundle_execution_position[1] = 0;
+    connections.schedule.callback_order.bundle_execution_position[2] = 1;
 
     SampleConnectionPlan feedback;
     feedback.source_type = iv::ChannelTypeId::mono;
@@ -904,11 +904,11 @@ TEST(GraphJitSampleStoragePlan, RealizesDetachedBranchAsPersistentFeedbackRing)
     group.canonical_source_layout = mono;
     group.connection_indices = {0};
     group.has_realtime_connections = true;
-    group.live_interval = ConnectionLiveIntervalPlan{
+    connections.schedule.callback_order.sample_producer_lifetimes.push_back({
         .begin = 0,
         .end = 1,
         .crosses_kernel_invocations = true,
-    };
+    });
     connections.sample_producer_groups.push_back(group);
 
     auto storage = build_sample_storage_plan({
@@ -1028,11 +1028,11 @@ TEST(GraphJitSampleStoragePlan, ZeroInitializedFeedbackUsesProducerHomeAndCopies
 
     ConnectionAnalysisPlan connections;
     add_identified_tick_test_nodes(connections, {1, 2, 3, 4});
-    connections.schedule.bundle_execution_position.resize(5);
-    connections.schedule.bundle_execution_position[1] = 0;
-    connections.schedule.bundle_execution_position[2] = 1;
-    connections.schedule.bundle_execution_position[3] = 2;
-    connections.schedule.bundle_execution_position[4] = 3;
+    connections.schedule.callback_order.bundle_execution_position.resize(5);
+    connections.schedule.callback_order.bundle_execution_position[1] = 0;
+    connections.schedule.callback_order.bundle_execution_position[2] = 1;
+    connections.schedule.callback_order.bundle_execution_position[3] = 2;
+    connections.schedule.callback_order.bundle_execution_position[4] = 3;
     add_acyclic_test_regions(connections);
 
     auto make_feedback = [&](std::size_t target_bundle,
@@ -1078,11 +1078,11 @@ TEST(GraphJitSampleStoragePlan, ZeroInitializedFeedbackUsesProducerHomeAndCopies
     group.canonical_source_layout = mono;
     group.connection_indices = {0, 1, 2};
     group.has_realtime_connections = true;
-    group.live_interval = ConnectionLiveIntervalPlan{
+    connections.schedule.callback_order.sample_producer_lifetimes.push_back({
         .begin = 0,
         .end = 3,
         .crosses_kernel_invocations = true,
-    };
+    });
     connections.sample_producer_groups.push_back(group);
 
     auto storage = build_sample_storage_plan({connections}, 8);
@@ -1197,10 +1197,10 @@ TEST(GraphJitSampleStoragePlan, DetachedCompositionUsesPersistentShiftedTimeline
 
     ConnectionAnalysisPlan connections;
     add_identified_tick_test_nodes(connections, {1, 2, 3});
-    connections.schedule.bundle_execution_position.resize(4);
-    connections.schedule.bundle_execution_position[1] = 0;
-    connections.schedule.bundle_execution_position[2] = 1;
-    connections.schedule.bundle_execution_position[3] = 2;
+    connections.schedule.callback_order.bundle_execution_position.resize(4);
+    connections.schedule.callback_order.bundle_execution_position[1] = 0;
+    connections.schedule.callback_order.bundle_execution_position[2] = 1;
+    connections.schedule.callback_order.bundle_execution_position[3] = 2;
 
     SampleConnectionPlan feedback;
     feedback.source_type = iv::ChannelTypeId::stereo;
@@ -1261,11 +1261,11 @@ TEST(GraphJitSampleStoragePlan, DetachedCompositionUsesPersistentShiftedTimeline
         group.canonical_source_layout = mono;
         group.connection_indices = {0};
         group.has_realtime_connections = true;
-        group.live_interval = ConnectionLiveIntervalPlan{
+        connections.schedule.callback_order.sample_producer_lifetimes.push_back({
             .begin = begin,
             .end = 2,
             .crosses_kernel_invocations = true,
-        };
+        });
         connections.sample_producer_groups.push_back(std::move(group));
     };
     append_group(left_source, 0);
@@ -1391,10 +1391,10 @@ TEST(GraphJitSampleStoragePlan, DetachedMixingAlignsUnequalSourceLatencies)
 
     ConnectionAnalysisPlan connections;
     add_identified_tick_test_nodes(connections, {1, 2, 3});
-    connections.schedule.bundle_execution_position.resize(4);
-    connections.schedule.bundle_execution_position[1] = 0;
-    connections.schedule.bundle_execution_position[2] = 1;
-    connections.schedule.bundle_execution_position[3] = 2;
+    connections.schedule.callback_order.bundle_execution_position.resize(4);
+    connections.schedule.callback_order.bundle_execution_position[1] = 0;
+    connections.schedule.callback_order.bundle_execution_position[2] = 1;
+    connections.schedule.callback_order.bundle_execution_position[3] = 2;
 
     SampleConnectionPlan feedback;
     feedback.source_type = iv::ChannelTypeId::stereo;
@@ -1448,11 +1448,11 @@ TEST(GraphJitSampleStoragePlan, DetachedMixingAlignsUnequalSourceLatencies)
         group.canonical_source_layout = mono;
         group.connection_indices = {0};
         group.has_realtime_connections = true;
-        group.live_interval = ConnectionLiveIntervalPlan{
+        connections.schedule.callback_order.sample_producer_lifetimes.push_back({
             .begin = begin,
             .end = 2,
             .crosses_kernel_invocations = true,
-        };
+        });
         connections.sample_producer_groups.push_back(std::move(group));
     };
     append_group(slow_source, 0);
@@ -1541,21 +1541,21 @@ TEST(GraphJitSampleStoragePlan, ConvertedFeedbackUsesCompactCarryTimeline)
     iv::NodeBundlePortId const source_port{1, iv::PortKind::sample, 0};
 
     ConnectionAnalysisPlan connections;
-    connections.schedule.bundle_execution_position.resize(3);
-    connections.schedule.bundle_execution_position[1] = 1;
-    connections.schedule.bundle_execution_position[2] = 0;
+    connections.schedule.callback_order.bundle_execution_position.resize(3);
+    connections.schedule.callback_order.bundle_execution_position[1] = 1;
+    connections.schedule.callback_order.bundle_execution_position[2] = 0;
     // Bundle 2 runs before bundle 1 and reads bundle 1's earlier values
     // through the detach, so the two form one cyclic region.
-    connections.schedule.regions = {SccRegionPlan{
+    connections.schedule.topology.regions = {SccRegionPlan{
         .nodes = {1, 2},
         .execution_order = {2, 1},
         .cyclic = true,
         .maximum_block_size = 6,
         .scc_feedback_latency = 6,
     }};
-    connections.schedule.region_order = {0};
-    connections.schedule.ready_groups = {{0}};
-    connections.schedule.bundle_to_region = {std::nullopt, 0, 0};
+    connections.schedule.callback_order.region_order = {0};
+    connections.schedule.callback_order.ready_groups = {{0}};
+    connections.schedule.topology.bundle_to_region = {std::nullopt, 0, 0};
 
     SampleConnectionPlan feedback;
     feedback.source_type = iv::ChannelTypeId::mono;
@@ -1589,11 +1589,11 @@ TEST(GraphJitSampleStoragePlan, ConvertedFeedbackUsesCompactCarryTimeline)
     group.canonical_source_layout = mono;
     group.connection_indices = {0};
     group.has_realtime_connections = true;
-    group.live_interval = ConnectionLiveIntervalPlan{
+    connections.schedule.callback_order.sample_producer_lifetimes.push_back({
         .begin = 0,
         .end = 1,
         .crosses_kernel_invocations = true,
-    };
+    });
     connections.sample_producer_groups.push_back(group);
 
     auto storage = build_sample_storage_plan({connections}, 64);
@@ -1686,9 +1686,9 @@ TEST(GraphJitSampleStoragePlan, AliasableConversionReadsRetainedProducerHistoryD
     converted.target_history = 5;
     converted.requires_conversion = true;
     connections.sample_connections.push_back(converted);
-    connections.schedule.bundle_execution_position.resize(3);
-    connections.schedule.bundle_execution_position[1] = 0;
-    connections.schedule.bundle_execution_position[2] = 1;
+    connections.schedule.callback_order.bundle_execution_position.resize(3);
+    connections.schedule.callback_order.bundle_execution_position[1] = 0;
+    connections.schedule.callback_order.bundle_execution_position[2] = 1;
     add_acyclic_test_regions(connections);
 
     SampleProducerGroupPlan group;
@@ -1700,11 +1700,11 @@ TEST(GraphJitSampleStoragePlan, AliasableConversionReadsRetainedProducerHistoryD
         .retained_frames = 7,
         .channel_count = 1,
     };
-    group.live_interval = ConnectionLiveIntervalPlan{
+    connections.schedule.callback_order.sample_producer_lifetimes.push_back({
         .begin = 0,
         .end = 1,
         .crosses_kernel_invocations = true,
-    };
+    });
     connections.sample_producer_groups.push_back(group);
 
     auto storage = build_sample_storage_plan({connections}, 64);
@@ -1761,10 +1761,10 @@ TEST(GraphJitSampleStoragePlan, AliasableConvertedFanoutSharesRetainedProducerTi
     current.read_latency = 0;
     connections.sample_connections.push_back(current);
 
-    connections.schedule.bundle_execution_position.resize(4);
-    connections.schedule.bundle_execution_position[1] = 0;
-    connections.schedule.bundle_execution_position[2] = 1;
-    connections.schedule.bundle_execution_position[3] = 2;
+    connections.schedule.callback_order.bundle_execution_position.resize(4);
+    connections.schedule.callback_order.bundle_execution_position[1] = 0;
+    connections.schedule.callback_order.bundle_execution_position[2] = 1;
+    connections.schedule.callback_order.bundle_execution_position[3] = 2;
     add_acyclic_test_regions(connections);
 
     SampleProducerGroupPlan group;
@@ -1776,11 +1776,11 @@ TEST(GraphJitSampleStoragePlan, AliasableConvertedFanoutSharesRetainedProducerTi
         .retained_frames = 7,
         .channel_count = 1,
     };
-    group.live_interval = ConnectionLiveIntervalPlan{
+    connections.schedule.callback_order.sample_producer_lifetimes.push_back({
         .begin = 0,
         .end = 2,
         .crosses_kernel_invocations = true,
-    };
+    });
     connections.sample_producer_groups.push_back(group);
 
     auto storage = build_sample_storage_plan({connections}, 64);
@@ -1827,9 +1827,9 @@ TEST(GraphJitSampleStoragePlan, GeneratedConversionReadsAffectProducerStorageCos
     };
 
     ConnectionAnalysisPlan connections;
-    connections.schedule.bundle_execution_position.resize(3);
-    connections.schedule.bundle_execution_position[1] = 0;
-    connections.schedule.bundle_execution_position[2] = 1;
+    connections.schedule.callback_order.bundle_execution_position.resize(3);
+    connections.schedule.callback_order.bundle_execution_position[1] = 0;
+    connections.schedule.callback_order.bundle_execution_position[2] = 1;
     add_acyclic_test_regions(connections);
 
     SampleConnectionPlan converted;
@@ -1874,11 +1874,11 @@ TEST(GraphJitSampleStoragePlan, GeneratedConversionReadsAffectProducerStorageCos
     // Connection analysis has not yet seen the generated conversion reads. The
     // sample-buffer planner must replace this provisional choice using the work
     // it is about to emit.
-    group.live_interval = ConnectionLiveIntervalPlan{
+    connections.schedule.callback_order.sample_producer_lifetimes.push_back({
         .begin = 0,
         .end = 1,
         .crosses_kernel_invocations = true,
-    };
+    });
     connections.sample_producer_groups.push_back(group);
 
     auto storage = build_sample_storage_plan(
@@ -1917,11 +1917,11 @@ TEST(GraphJitSampleStoragePlan, RejectsTransientStorageThatCrossesKernelCalls)
         .sample_layout = iv::SampleStreamLayout::planar,
     };
     group.has_realtime_connections = true;
-    group.live_interval = ConnectionLiveIntervalPlan{
+    connections.schedule.callback_order.sample_producer_lifetimes.push_back({
         .begin = 0,
         .end = 1,
         .crosses_kernel_invocations = true,
-    };
+    });
     connections.sample_producer_groups.push_back(std::move(group));
 
     auto storage = build_sample_storage_plan({connections}, 64);

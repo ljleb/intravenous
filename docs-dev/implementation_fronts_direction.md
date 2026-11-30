@@ -558,7 +558,7 @@ The runtime operation and Shift+R are implemented in source. Runtime verificatio
 is pending.
 [Shared-ramp fixture](../tests/test_modules/graph_jit_runtime_shared_package/sample_conversion_and_feedback.inc#L818) ·
 [Fresh storage contract](../src/intravenous/graph_jit/realtime_port_state_transition.h#L251) ·
-[Transition lowering](../src/intravenous/graph_jit/lowering.cpp#L1336)
+[Transition lowering](../src/intravenous/graph_jit/graph_jit.cpp#L49230)
 
 ## Front 1: port constraints and realization
 
@@ -3306,6 +3306,17 @@ principle, because that compilation pays the cost.
    phases the build already times (CMake configure, Ninja build, package
    finalize, ORC load, definition configuration) for a cold and a warm cache,
    to find where the cold time goes before optimizing it.
+
+**Investigate packed-stack search (implementation observation, 2026-11-29).**
+`fit_realtime_stack()` tests each candidate against the packed byte budget
+and uses increasing stack weight and a binary search to find a fitting
+layout. The first-fit packer can use more total bytes after an individual
+request shrinks. Measure actual Sample and Event trials to see whether
+layouts cross the budget in both directions as the weight changes and
+whether the search misses a useful candidate. That evidence can guide a
+change to trial selection or packing policy. The semantic refactor
+preserves the current policy.
+[Isolated packing counterexample](runtime_responsibility_audit.md#stack-budget-retries)
 
 **Precompiled realtime root (implementation status, 2026-11-10; built by the
 repository owner, all tests pass).**
@@ -7693,7 +7704,7 @@ were collected under `/tmp/iv-saw-batch-v4kwicnz`.
 To repeat the probe, use `IV_GRAPH_JIT_PROFILE_DIR` and
 `IV_GRAPH_JIT_DUMP_IR=1` for the IR and trace both dispatch functions for
 one block. The debugger trace gives dispatch counts only. [Realtime
-dispatch](../src/intravenous/graph_jit/realtime_root.cpp)
+dispatch](../src/intravenous/graph_jit/graph_jit.cpp#L35765)
 
 #### Proposed optimization and measurements
 
@@ -7781,9 +7792,17 @@ continue to govern observable behavior._
   Authored detach validation still precedes planning for manual overrides.
   Native test verification is pending.
 
-### Semantic refactoring after core implementation
+<a id="semantic-refactoring-after-core-implementation"></a>
 
-_Planned work after the core application is implemented._
+### Semantic refactoring
+
+_Owner decision, 2026-11-29. Start these passes now._
+
+The [earlier plan](./historical/semantic_refactoring_scope_before_large_modules_2026-11-26.md#earlier-start-condition)
+deferred the work until after core implementation. Finish one existing
+application module before starting the next. Use its current responsibilities
+to set the scope. Record issues that require a change between modules so the
+review at the end can consider them together.
 
 Run one pass per large existing application module. Use the current module
 boundaries to set the scope of each pass. Trace the data and obligations that
@@ -7825,6 +7844,180 @@ or reconstruct information.
 After all module passes are complete, review the boundaries between modules.
 Use the resulting contracts and data flows to decide whether to move any
 responsibilities or change any interfaces.
+
+#### Working method for tracing dependencies
+
+This is a working draft. Update it when a pass exposes a misleading rule,
+a counterexample, or a better way to find the next change.
+
+- Anchor the investigation in a concrete operation and the result or
+  effect it must produce. An entry point supplies the overall contract.
+  A handoff between two stages often exposes discarded information or a
+  premature decision. A local invariant can also be the first clue.
+  From wherever the evidence starts, trace back to the facts that justify
+  it and forward to the consumers that rely on it.
+- Follow the records and their fields. Identify who establishes each
+  fact, when it becomes true, and what changes would invalidate it. Check
+  which callbacks, retries, alternate views, and failure paths use that
+  fact. Records with identical shapes can describe different graph views,
+  time ranges, or choices. Similar code is a reason to investigate.
+  Reuse requires evidence that the same fact still holds for the consumer.
+- Apply each locally established change while the implementation is still
+  together. Put a decision where its required inputs are known. Keep the
+  result a later stage needs if it would otherwise reconstruct it. A
+  change can cross former helper boundaries when the proof crosses them.
+  Keep steps together when they genuinely constrain each other. For
+  example, Tick order affects storage lifetimes, and the packed arena size
+  can cause GraphJit to try another order. A retry can keep facts whose
+  inputs stayed the same and recompute the ones that changed.
+  Narrow a consumer's inputs when that distinction is proven. For
+  example, Tick capture sizing reads the region and its slice size.
+  It can take `TickRegionTopology` directly and stay independent of
+  `TickCallbackOrder`, which is replaced during batch admission.
+  Build facts specific to a candidate when its first consumer needs
+  them. For example, batch preflight can reject a Tick order using
+  callback imports and block limits. Producer lifetimes belong to the
+  order that reaches storage planning. Commit the order after storage
+  and batch admission both succeed.
+  Compare the granularity of two consumers before sharing their results.
+  Sample carries and Event operations use one map from callback positions
+  to Tick regions. A compact Sample carry can span a batched ready group
+  and an Event operation uses its own region. The position map can serve
+  both lifetime rules.
+  [Tick order example](runtime_responsibility_audit.md#preparing-one-tick-order)
+  A relationship can be final before its placement is known. A Sample
+  representation gets its transient allocation index when created. Its
+  byte offset can only be assigned once all reader lifetimes are known.
+  Carrying the index forward lets packing use the final lifetimes
+  without maintaining another set of lifetimes during preparation.
+  Check how many consumers share a mutable binding before carrying its
+  identity forward. During Sample cutover, two target channels can name one
+  `SampleCompositionInputPlan`. If their transfers allocate separate
+  suffixes, knowing the exact input index still leaves one input with two
+  competing storage destinations.
+  Check the lifetime of the proof as well as the record. An ordinary
+  Sample conversion can share a materialization with the same layout
+  and transform among one producer's ordinary readers. That key alone
+  says too little about conversions emitted for detached readers.
+  Check whether a consumer needs the initial plan or the candidate as
+  edited so far. In cutover, an output mirror can establish when a
+  steady representation is ready. A later input suffix has to see that
+  writer when it chooses its own copy step.
+- Check the same operation through to its observable result. Include
+  diagnostic order, state changes, and resource use where they matter.
+  For GraphJit arena placement, byte ranges are half-open and live
+  intervals are inclusive. Either convention affects whether ranges can
+  share storage. Compare exact offsets and failure cases when changing
+  the search algorithm. Measure both the costly case and ordinary cases
+  when an optimization trades one kind of work for another. A tree of
+  free ranges sped up an arena with thousands of live allocations but
+  added overhead when few were live. GraphJit could keep its vector
+  because it only needed an upper bound on gap size to skip the search.
+  That bound can be loose. The chosen offset still has to be exact.
+  Check how properties compose across stages. For example, making one
+  request smaller can increase the first-fit arena's final size by moving
+  a later allocation into a hole that another range could have reused.
+  This counterexample establishes a property of the packer. Testing which
+  cases can arise in the storage trials takes separate evidence.
+
+Keep short notes on the clue, the evidence that made a change safe, and
+the cases that limited it. Revisit those notes after the pass to see which
+dependencies suggest a lasting boundary and which parts of the method
+are useful in the next application module.
+
+#### Proposed module order
+
+The first two passes establish what compilation produces and what execution
+uses. The next three clarify who owns the graph edit before project-authored
+modules add another kind of edit. Each row is a separate pass. Use the
+[app-module inventory](./project_graph_application_architecture.md#app-module-inventory)
+and the [server composition](../src/intravenous/app/app.cpp#L321) for the native
+ownership boundaries.
+
+| Order | Application module | What to follow through the flattened implementation |
+| --- | --- | --- |
+| 1 | `GraphJit` | A `ConfiguredGraph` and the pinned package revisions through port realization, routing, scheduling, storage, and code emission into a `CompiledGraph`. |
+| 2 | `GraphExecutor` | A prepared generation and a device request through transport selection, early Tick, due background requests, cutover, and recording publication. |
+| 3 | `NodeInstances` | Construction arguments through `NodeRef` reference order, configuration reuse, and placement and identity in the configured graph. |
+| 4 | `GraphConnections` | Authored endpoints through resolution, missing or invalid endpoints, and connection changes on the configured graph. |
+| 5 | `ProjectGraph` | An edit through validation, undo, configured publication, compilation, and executable acceptance. Trace graph-scope reads against those same revisions. |
+| 6 | `ProjectPersistence` | Committed project state through serialization and replay. Follow the ownership of each saved field and the order of commands that restore it. |
+| 7 | `ProjectAutosave` | A committed change through scheduling, saving, failure, and retry. Include its service loop where it calls into persistence. |
+| 8 | `Observations` | An interest through address resolution, reconciliation, cancellation, execution generation, and delivery to each client. |
+| 9 | `SocketRpcServer` | A request through admission, revision checks, command ordering, reply transfer, and notification delivery. |
+| 10 | `SystemAudioDevices` | A device change or callback through logical binding, clock synchronization, buffering, and the call into execution. |
+| 11 | `PackageJit` | A build request through source identity, artifact selection, loading, and lifetime of the resulting revision. |
+| 12 | `PackageDefinitions` | A completed package batch through accepted revision and catalog publication. |
+| 13 | `NodeDefinitions` | Accepted package revisions through node-definition lookup and the snapshot used for construction. |
+| 14 | `PackageWatcher` | A file change or explicit rebuild through scheduling, batch refresh, supersession, and publication. Include the service that drives it. |
+| 15 | `IvModuleSourceIntrospection` | Source identity through symbolic-node matching, source navigation, and stale replies. |
+
+After the native passes, start with the extension's `WorkspaceSession`.
+Follow server lifetime, project revisions, and interactions that span requests.
+Next, trace `GraphEditorProvider` from panel input through shared selection and
+snapshot delivery. Then trace the webview editor from graph snapshots through
+lane layout, port gestures, observations, and presentation updates. That pass
+will identify what the main editor and filtered source panel can share.
+
+#### First pass on GraphJit
+
+Take the whole `GraphJit` compilation path as one pass, beginning at
+`GraphJit::Impl::compile_impl()`. Keep the implementation together in
+`graph_jit.cpp` while the boundaries between operations are still changing.
+Derive smaller units in that file from what each operation owns and what
+its consumers need. Review extraction into separate app modules later.
+[Compilation entry](../src/intravenous/graph_jit/graph_jit.cpp#L6294)
+
+An example raised during review gives us a place to look for the same
+problem throughout `graph_jit.cpp`. Check the operations that establish
+the same facts, the call sites that use them, and the other sections that
+implement similar policies. Keep the file inventory open as the work
+proceeds so the visible example does not set the scope of the pass.
+
+Start the review at the compilation entry points. Each should fit on one
+screen and show the order in which GraphJit establishes facts, consumes
+them, and publishes a result. Give each function a comment that explains
+its purpose, each input, and what it returns or changes. The body limit
+is 27 physical lines from opening brace through closing brace. The line
+limit is 80 columns. When an expression needs several continuation
+lines, look for the operation or condition that can be named. Check for
+nested control flow, including loops that hide graph traversal. Allow a
+single-line guard inside a loop.
+
+Names describe the data a step can actually handle. Continuous storage
+can hold types such as `FractionalGlobalIndex`. `Sample` is a specific
+value type and matters where an operation requires audio arithmetic.
+Trace existing record and enum names to their definitions before deciding
+which names can change inside GraphJit.
+
+Use Sample storage as the first trace. Follow an authored input and its
+resolved connections through `build_lowering_plan()` and
+`build_sample_storage_plan()` to the storage and bindings each callback
+uses. Trace a batch rejection and see which records the next trial can reuse.
+Follow the Event and background paths before finishing the pass, so each
+extracted contract accounts for all of its consumers.
+[Lowering plan](../src/intravenous/graph_jit/graph_jit.cpp#L45684) ·
+[Sample storage planner](../src/intravenous/graph_jit/graph_jit.cpp#L30833) ·
+[Existing findings](./runtime_responsibility_audit.md#sample-storage-planning)
+
+The first reductions separate Tick order and buffer admission from node
+declarations. Schedule retries retain the normalized routes and background
+bindings. Stack pressure searches reuse rejected storage choices. Cutover
+preparation shares the compilation records that both roots read and copies
+only the Tick bindings it can change.
+[Admission and cutover audit](./runtime_responsibility_audit.md#stack-budget-retries)
+
+Capture the baseline before editing. Use existing tests and selected
+`simple_sine` traces for wire conversion, input fallback, detached feedback,
+and a cutover that preserves node state. Compare diagnostics, callback order,
+storage requirements, and output samples where those form part of the
+contract. Measure compile time and render cost for work that moves or
+disappears. Use an isolated build when verification needs a new binary.
+
+For review, show which decisions or passes disappeared and which records now
+carry the remaining decisions. Include the test and measurement results.
+Record any unresolved boundary issue with its owner before starting
+`GraphExecutor`.
 
 ### Project-authored presentation lanes (2026-11-20)
 

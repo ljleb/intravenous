@@ -213,8 +213,8 @@ TEST_F(GraphJitRuntimeFixture, ExactTypeEventDetachFeedback)
     ASSERT_TRUE(detached->detach.has_value());
     EXPECT_EQ(detached->detach->loop_extra_latency, 10u);
     ASSERT_TRUE(detached->detach_region.has_value());
-    ASSERT_LT(*detached->detach_region, analysis->schedule.regions.size());
-    auto const& region = analysis->schedule.regions[*detached->detach_region];
+    ASSERT_LT(*detached->detach_region, analysis->schedule.topology.regions.size());
+    auto const& region = analysis->schedule.topology.regions[*detached->detach_region];
     ASSERT_TRUE(region.cyclic);
     EXPECT_EQ(region.maximum_block_size, 8u);
     EXPECT_EQ(region.scc_feedback_latency, 8u);
@@ -462,15 +462,15 @@ TEST_F(GraphJitRuntimeFixture, EventFanInStagesAcyclicIngressIntoFeedbackScc)
             return !connection.detach && connection.sources.size() == 2;
         });
     ASSERT_NE(mixed, analysis->event_connections.end());
-    auto const first_region = analysis->schedule.bundle_to_region[
+    auto const first_region = analysis->schedule.topology.bundle_to_region[
         mixed->sources[0].bundle];
-    auto const second_region = analysis->schedule.bundle_to_region[
+    auto const second_region = analysis->schedule.topology.bundle_to_region[
         mixed->sources[1].bundle];
     ASSERT_TRUE(first_region.has_value());
     ASSERT_TRUE(second_region.has_value());
     EXPECT_NE(*first_region, *second_region);
-    EXPECT_TRUE(analysis->schedule.regions[*first_region].cyclic);
-    EXPECT_FALSE(analysis->schedule.regions[*second_region].cyclic);
+    EXPECT_TRUE(analysis->schedule.topology.regions[*first_region].cyclic);
+    EXPECT_FALSE(analysis->schedule.topology.regions[*second_region].cyclic);
 
     auto compiled = compile_graph(graph, 214);
     ASSERT_TRUE(compiled.succeeded())
@@ -545,11 +545,11 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccConsumesRetainedAndConvertedHisto
             continue;
         }
         auto const target = connection.targets.front().bundle;
-        ASSERT_LT(target, analysis->schedule.bundle_to_region.size());
-        ASSERT_TRUE(analysis->schedule.bundle_to_region[target].has_value());
-        auto const region = *analysis->schedule.bundle_to_region[target];
-        ASSERT_LT(region, analysis->schedule.regions.size());
-        if (!analysis->schedule.regions[region].cyclic) continue;
+        ASSERT_LT(target, analysis->schedule.topology.bundle_to_region.size());
+        ASSERT_TRUE(analysis->schedule.topology.bundle_to_region[target].has_value());
+        auto const region = *analysis->schedule.topology.bundle_to_region[target];
+        ASSERT_LT(region, analysis->schedule.topology.regions.size());
+        if (!analysis->schedule.topology.regions[region].cyclic) continue;
         ++retained_inside_connections;
         if (connection.source_type == iv::EventTypeId::trigger
             && connection.target_type == iv::EventTypeId::trigger
@@ -645,20 +645,20 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccFansOutToAcyclicConsumer)
             }
             auto const source = connection.sources.front().bundle;
             auto const target = connection.targets.front().bundle;
-            if (source >= analysis->schedule.bundle_to_region.size()
-                || target >= analysis->schedule.bundle_to_region.size()
-                || !analysis->schedule.bundle_to_region[source]
-                || !analysis->schedule.bundle_to_region[target]) {
+            if (source >= analysis->schedule.topology.bundle_to_region.size()
+                || target >= analysis->schedule.topology.bundle_to_region.size()
+                || !analysis->schedule.topology.bundle_to_region[source]
+                || !analysis->schedule.topology.bundle_to_region[target]) {
                 return false;
             }
             auto const source_region =
-                *analysis->schedule.bundle_to_region[source];
+                *analysis->schedule.topology.bundle_to_region[source];
             auto const target_region =
-                *analysis->schedule.bundle_to_region[target];
-            return source_region < analysis->schedule.regions.size()
-                && target_region < analysis->schedule.regions.size()
-                && analysis->schedule.regions[source_region].cyclic
-                && !analysis->schedule.regions[target_region].cyclic;
+                *analysis->schedule.topology.bundle_to_region[target];
+            return source_region < analysis->schedule.topology.regions.size()
+                && target_region < analysis->schedule.topology.regions.size()
+                && analysis->schedule.topology.regions[source_region].cyclic
+                && !analysis->schedule.topology.regions[target_region].cyclic;
         });
     ASSERT_NE(fanout, analysis->event_connections.end());
     EXPECT_TRUE(fanout->requires_block_materialization);
@@ -729,20 +729,20 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccRetainsUnfinalLatencyEvents)
             }
             auto const source = connection.sources.front().bundle;
             auto const target = connection.targets.front().bundle;
-            if (source >= analysis->schedule.bundle_to_region.size()
-                || target >= analysis->schedule.bundle_to_region.size()
-                || !analysis->schedule.bundle_to_region[source]
-                || !analysis->schedule.bundle_to_region[target]) {
+            if (source >= analysis->schedule.topology.bundle_to_region.size()
+                || target >= analysis->schedule.topology.bundle_to_region.size()
+                || !analysis->schedule.topology.bundle_to_region[source]
+                || !analysis->schedule.topology.bundle_to_region[target]) {
                 return false;
             }
             auto const source_region =
-                *analysis->schedule.bundle_to_region[source];
+                *analysis->schedule.topology.bundle_to_region[source];
             auto const target_region =
-                *analysis->schedule.bundle_to_region[target];
-            return source_region < analysis->schedule.regions.size()
-                && target_region < analysis->schedule.regions.size()
-                && analysis->schedule.regions[source_region].cyclic
-                && !analysis->schedule.regions[target_region].cyclic;
+                *analysis->schedule.topology.bundle_to_region[target];
+            return source_region < analysis->schedule.topology.regions.size()
+                && target_region < analysis->schedule.topology.regions.size()
+                && analysis->schedule.topology.regions[source_region].cyclic
+                && !analysis->schedule.topology.regions[target_region].cyclic;
         });
     ASSERT_NE(fanout, analysis->event_connections.end());
     EXPECT_EQ(fanout->source_history, 0u);
@@ -765,9 +765,8 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccRetainsUnfinalLatencyEvents)
     auto const group = std::ranges::find_if(
         analysis->event_producer_groups,
         [&](iv::graph_jit::detail::EventProducerGroupPlan const& candidate) {
-            return std::ranges::find(
-                       candidate.connection_indices, fanout_index)
-                != candidate.connection_indices.end();
+            return std::ranges::contains(candidate.connections, fanout_index,
+                &iv::graph_jit::detail::EventProducerGroupPlan::Connection::connection_index);
         });
     ASSERT_NE(group, analysis->event_producer_groups.end());
     ASSERT_FALSE(group->external_boundary);
@@ -892,20 +891,20 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccPersistentRingRetainsUnfinalLaten
             }
             auto const source = connection.sources.front().bundle;
             auto const target = connection.targets.front().bundle;
-            if (source >= analysis->schedule.bundle_to_region.size()
-                || target >= analysis->schedule.bundle_to_region.size()
-                || !analysis->schedule.bundle_to_region[source]
-                || !analysis->schedule.bundle_to_region[target]) {
+            if (source >= analysis->schedule.topology.bundle_to_region.size()
+                || target >= analysis->schedule.topology.bundle_to_region.size()
+                || !analysis->schedule.topology.bundle_to_region[source]
+                || !analysis->schedule.topology.bundle_to_region[target]) {
                 return false;
             }
             auto const source_region =
-                *analysis->schedule.bundle_to_region[source];
+                *analysis->schedule.topology.bundle_to_region[source];
             auto const target_region =
-                *analysis->schedule.bundle_to_region[target];
-            return source_region < analysis->schedule.regions.size()
-                && target_region < analysis->schedule.regions.size()
-                && analysis->schedule.regions[source_region].cyclic
-                && !analysis->schedule.regions[target_region].cyclic;
+                *analysis->schedule.topology.bundle_to_region[target];
+            return source_region < analysis->schedule.topology.regions.size()
+                && target_region < analysis->schedule.topology.regions.size()
+                && analysis->schedule.topology.regions[source_region].cyclic
+                && !analysis->schedule.topology.regions[target_region].cyclic;
         });
     ASSERT_NE(fanout, analysis->event_connections.end());
     EXPECT_EQ(fanout->source_history, 0u);
@@ -918,9 +917,8 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccPersistentRingRetainsUnfinalLaten
     auto const group = std::ranges::find_if(
         analysis->event_producer_groups,
         [&](iv::graph_jit::detail::EventProducerGroupPlan const& candidate) {
-            return std::ranges::find(
-                       candidate.connection_indices, fanout_index)
-                != candidate.connection_indices.end();
+            return std::ranges::contains(candidate.connections, fanout_index,
+                &iv::graph_jit::detail::EventProducerGroupPlan::Connection::connection_index);
         });
     ASSERT_NE(group, analysis->event_producer_groups.end());
     ASSERT_FALSE(group->external_boundary);
@@ -1060,12 +1058,11 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccConvertsFanoutToAcyclicConsumer)
     auto const group = std::ranges::find_if(
         analysis->event_producer_groups,
         [&](iv::graph_jit::detail::EventProducerGroupPlan const& candidate) {
-            return std::ranges::find(
-                       candidate.connection_indices,
-                       static_cast<std::size_t>(
+            return std::ranges::contains(candidate.connections,
+                static_cast<std::size_t>(
                            std::distance(
-                               analysis->event_connections.begin(), fanout)))
-                != candidate.connection_indices.end();
+                               analysis->event_connections.begin(), fanout)),
+                &iv::graph_jit::detail::EventProducerGroupPlan::Connection::connection_index);
         });
     ASSERT_NE(group, analysis->event_producer_groups.end());
     ASSERT_FALSE(group->external_boundary);
@@ -1137,20 +1134,20 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccRetainsOutboundTargetHistory)
             }
             auto const source = connection.sources.front().bundle;
             auto const target = connection.targets.front().bundle;
-            if (source >= analysis->schedule.bundle_to_region.size()
-                || target >= analysis->schedule.bundle_to_region.size()
-                || !analysis->schedule.bundle_to_region[source]
-                || !analysis->schedule.bundle_to_region[target]) {
+            if (source >= analysis->schedule.topology.bundle_to_region.size()
+                || target >= analysis->schedule.topology.bundle_to_region.size()
+                || !analysis->schedule.topology.bundle_to_region[source]
+                || !analysis->schedule.topology.bundle_to_region[target]) {
                 return false;
             }
             auto const source_region =
-                *analysis->schedule.bundle_to_region[source];
+                *analysis->schedule.topology.bundle_to_region[source];
             auto const target_region =
-                *analysis->schedule.bundle_to_region[target];
-            return source_region < analysis->schedule.regions.size()
-                && target_region < analysis->schedule.regions.size()
-                && analysis->schedule.regions[source_region].cyclic
-                && !analysis->schedule.regions[target_region].cyclic;
+                *analysis->schedule.topology.bundle_to_region[target];
+            return source_region < analysis->schedule.topology.regions.size()
+                && target_region < analysis->schedule.topology.regions.size()
+                && analysis->schedule.topology.regions[source_region].cyclic
+                && !analysis->schedule.topology.regions[target_region].cyclic;
         });
     ASSERT_NE(fanout, analysis->event_connections.end());
     EXPECT_EQ(fanout->source_history, 0u);
@@ -1163,9 +1160,8 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccRetainsOutboundTargetHistory)
     auto const group = std::ranges::find_if(
         analysis->event_producer_groups,
         [&](iv::graph_jit::detail::EventProducerGroupPlan const& candidate) {
-            return std::ranges::find(
-                       candidate.connection_indices, fanout_index)
-                != candidate.connection_indices.end();
+            return std::ranges::contains(candidate.connections, fanout_index,
+                &iv::graph_jit::detail::EventProducerGroupPlan::Connection::connection_index);
         });
     ASSERT_NE(group, analysis->event_producer_groups.end());
     ASSERT_FALSE(group->external_boundary);
@@ -1285,20 +1281,20 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccComposesLatencyHistoryAndConversi
             }
             auto const source = connection.sources.front().bundle;
             auto const target = connection.targets.front().bundle;
-            if (source >= analysis->schedule.bundle_to_region.size()
-                || target >= analysis->schedule.bundle_to_region.size()
-                || !analysis->schedule.bundle_to_region[source]
-                || !analysis->schedule.bundle_to_region[target]) {
+            if (source >= analysis->schedule.topology.bundle_to_region.size()
+                || target >= analysis->schedule.topology.bundle_to_region.size()
+                || !analysis->schedule.topology.bundle_to_region[source]
+                || !analysis->schedule.topology.bundle_to_region[target]) {
                 return false;
             }
             auto const source_region =
-                *analysis->schedule.bundle_to_region[source];
+                *analysis->schedule.topology.bundle_to_region[source];
             auto const target_region =
-                *analysis->schedule.bundle_to_region[target];
-            return source_region < analysis->schedule.regions.size()
-                && target_region < analysis->schedule.regions.size()
-                && analysis->schedule.regions[source_region].cyclic
-                && !analysis->schedule.regions[target_region].cyclic;
+                *analysis->schedule.topology.bundle_to_region[target];
+            return source_region < analysis->schedule.topology.regions.size()
+                && target_region < analysis->schedule.topology.regions.size()
+                && analysis->schedule.topology.regions[source_region].cyclic
+                && !analysis->schedule.topology.regions[target_region].cyclic;
         });
     ASSERT_NE(fanout, analysis->event_connections.end());
     EXPECT_EQ(fanout->source_type, iv::EventTypeId::boundary);
@@ -1318,9 +1314,8 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccComposesLatencyHistoryAndConversi
     auto const group = std::ranges::find_if(
         analysis->event_producer_groups,
         [&](iv::graph_jit::detail::EventProducerGroupPlan const& candidate) {
-            return std::ranges::find(
-                       candidate.connection_indices, fanout_index)
-                != candidate.connection_indices.end();
+            return std::ranges::contains(candidate.connections, fanout_index,
+                &iv::graph_jit::detail::EventProducerGroupPlan::Connection::connection_index);
         });
     ASSERT_NE(group, analysis->event_producer_groups.end());
     ASSERT_FALSE(group->external_boundary);
@@ -1445,20 +1440,20 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccPersistentRingRetainsOutboundTarg
             }
             auto const source = connection.sources.front().bundle;
             auto const target = connection.targets.front().bundle;
-            if (source >= analysis->schedule.bundle_to_region.size()
-                || target >= analysis->schedule.bundle_to_region.size()
-                || !analysis->schedule.bundle_to_region[source]
-                || !analysis->schedule.bundle_to_region[target]) {
+            if (source >= analysis->schedule.topology.bundle_to_region.size()
+                || target >= analysis->schedule.topology.bundle_to_region.size()
+                || !analysis->schedule.topology.bundle_to_region[source]
+                || !analysis->schedule.topology.bundle_to_region[target]) {
                 return false;
             }
             auto const source_region =
-                *analysis->schedule.bundle_to_region[source];
+                *analysis->schedule.topology.bundle_to_region[source];
             auto const target_region =
-                *analysis->schedule.bundle_to_region[target];
-            return source_region < analysis->schedule.regions.size()
-                && target_region < analysis->schedule.regions.size()
-                && analysis->schedule.regions[source_region].cyclic
-                && !analysis->schedule.regions[target_region].cyclic;
+                *analysis->schedule.topology.bundle_to_region[target];
+            return source_region < analysis->schedule.topology.regions.size()
+                && target_region < analysis->schedule.topology.regions.size()
+                && analysis->schedule.topology.regions[source_region].cyclic
+                && !analysis->schedule.topology.regions[target_region].cyclic;
         });
     ASSERT_NE(fanout, analysis->event_connections.end());
     EXPECT_EQ(fanout->source_history, 0u);
@@ -1471,9 +1466,8 @@ TEST_F(GraphJitRuntimeFixture, EventFeedbackSccPersistentRingRetainsOutboundTarg
     auto const group = std::ranges::find_if(
         analysis->event_producer_groups,
         [&](iv::graph_jit::detail::EventProducerGroupPlan const& candidate) {
-            return std::ranges::find(
-                       candidate.connection_indices, fanout_index)
-                != candidate.connection_indices.end();
+            return std::ranges::contains(candidate.connections, fanout_index,
+                &iv::graph_jit::detail::EventProducerGroupPlan::Connection::connection_index);
         });
     ASSERT_NE(group, analysis->event_producer_groups.end());
     ASSERT_FALSE(group->external_boundary);

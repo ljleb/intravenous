@@ -7,10 +7,10 @@
 #include "../../event_source_test_support.h"
 
 #include <intravenous/graph/reflected_node_operations.h>
-#include <intravenous/graph_jit/activity_runtime.h>
+#include <intravenous/graph/builder/activity_runtime.h>
 #include <intravenous/graph_jit/connection_plan.h>
-#include <intravenous/graph_jit/event_conversion_runtime.h>
-#include <intravenous/graph_jit/event_retention_runtime.h>
+#include <intravenous/graph/builder/event_conversion_runtime.h>
+#include <intravenous/graph/builder/event_retention_runtime.h>
 #include <intravenous/graph_jit/sample_storage_plan.h>
 #include <intravenous/graph_jit/transient_arena_plan.h>
 #include <intravenous/node/resources.h>

@@ -472,8 +472,8 @@ TEST_F(GraphJitRuntimeFixture, ExactSampleDetachFeedback)
             *detached->detach_initial_value)),
         -0.625f);
     ASSERT_TRUE(detached->detach_region.has_value());
-    ASSERT_LT(*detached->detach_region, analysis->schedule.regions.size());
-    auto const& region = analysis->schedule.regions[*detached->detach_region];
+    ASSERT_LT(*detached->detach_region, analysis->schedule.topology.regions.size());
+    auto const& region = analysis->schedule.topology.regions[*detached->detach_region];
     ASSERT_TRUE(region.cyclic);
     EXPECT_EQ(region.maximum_block_size, 4u);
     EXPECT_EQ(region.scc_feedback_latency, 4u);
@@ -599,22 +599,22 @@ TEST_F(GraphJitRuntimeFixture, SampleFeedbackSccFansOutToAcyclicIdentityAndConve
         auto const source_bundle =
             connection.source_channel_timings.front().source.bundle;
         auto const target_bundle = connection.target_port.node_bundle_handle;
-        if (source_bundle >= analysis->schedule.bundle_to_region.size()
-            || target_bundle >= analysis->schedule.bundle_to_region.size()
-            || !analysis->schedule.bundle_to_region[source_bundle]
-            || !analysis->schedule.bundle_to_region[target_bundle]) {
+        if (source_bundle >= analysis->schedule.topology.bundle_to_region.size()
+            || target_bundle >= analysis->schedule.topology.bundle_to_region.size()
+            || !analysis->schedule.topology.bundle_to_region[source_bundle]
+            || !analysis->schedule.topology.bundle_to_region[target_bundle]) {
             continue;
         }
         auto const source_region =
-            *analysis->schedule.bundle_to_region[source_bundle];
+            *analysis->schedule.topology.bundle_to_region[source_bundle];
         auto const target_region =
-            *analysis->schedule.bundle_to_region[target_bundle];
-        if (source_region >= analysis->schedule.regions.size()
-            || target_region >= analysis->schedule.regions.size()) {
+            *analysis->schedule.topology.bundle_to_region[target_bundle];
+        if (source_region >= analysis->schedule.topology.regions.size()
+            || target_region >= analysis->schedule.topology.regions.size()) {
             continue;
         }
-        if (analysis->schedule.regions[source_region].cyclic
-            && !analysis->schedule.regions[target_region].cyclic) {
+        if (analysis->schedule.topology.regions[source_region].cyclic
+            && !analysis->schedule.topology.regions[target_region].cyclic) {
             ++fanout_leaving_cycle;
         }
     }
@@ -679,6 +679,65 @@ TEST_F(GraphJitRuntimeFixture, SampleFeedbackSccFansOutToAcyclicIdentityAndConve
     EXPECT_FLOAT_EQ(converted_history->history_5_left, 9.375f);
     EXPECT_FLOAT_EQ(converted_history->history_5_right, 9.375f);
     EXPECT_EQ(converted_history->marker, 0xa1b2c3d4e5f60718ull);
+}
+
+TEST_F(GraphJitRuntimeFixture, OrdinaryDownmixReadsCurrentProducerHomeFeedbackSamples)
+{
+    auto graph = configured_module_graph(
+        *revision, "iv.test.graph_jit.state_context.downmixed_sample_feedback");
+    ASSERT_TRUE(graph);
+
+    for (auto const use_ring : {false, true}) {
+        SCOPED_TRACE(use_ring ? "persistent ring" : "compact carry");
+        iv::GraphJit compiler(iv::GraphJitConfig{
+            .sample_rate = 88200,
+            .block_size = 64,
+            .realtime_storage_cost_model = {
+                .persistent_footprint_byte_weight = use_ring ? 0u : 2u,
+            },
+        });
+        auto compiled = compiler.compile(iv::GraphJitCompileRequest{
+            .graph = graph,
+            .definitions = definitions,
+        });
+        ASSERT_TRUE(compiled.succeeded())
+            << (compiled.diagnostics.empty() ? "" : compiled.diagnostics.front().message);
+
+        auto const& layout = compiled.compiled_graph->node_layout;
+        ASSERT_EQ(compiled.timings.size(), 1u);
+        auto const& storage_plan = compiled.timings.front().realtime_storage;
+        EXPECT_NE(storage_plan.selection_signature.find(";Sf:p;"), std::string::npos);
+        EXPECT_EQ(storage_plan.stack_with_persistent_carry_decisions, use_ring ? 0u : 1u);
+        EXPECT_EQ(storage_plan.full_node_storage_decisions, use_ring ? 1u : 0u);
+
+        auto storage = layout.create_storage(resources);
+        storage.initialize();
+        SampleConsumerProbeStateMirror const* observer = nullptr;
+        for (std::size_t node = 0; node < layout.nodes.size(); ++node) {
+            if (layout.nodes[node].state_size == sizeof(SampleConsumerProbeStateMirror)) {
+                ASSERT_EQ(observer, nullptr);
+                observer = static_cast<SampleConsumerProbeStateMirror const*>(storage.state_ptr(node));
+            }
+        }
+        ASSERT_NE(observer, nullptr);
+
+        auto const tick = [&](std::int64_t begin, std::size_t count) {
+            compiled.compiled_graph->root_operations.tick_block(
+                storage.buffer().data(), &empty_tick_invocation, index(begin), count);
+        };
+        // Each feedback round adds one in the mono node, then the stereo
+        // producer adds one more on average. Both root calls split a round.
+        tick(0, 10);
+        EXPECT_EQ(observer->calls, 1u);
+        EXPECT_FLOAT_EQ(observer->first, 2.0f);
+        EXPECT_FLOAT_EQ(observer->last, 6.0f);
+        EXPECT_FLOAT_EQ(observer->sum, 36.0f);
+        tick(10, 7);
+        EXPECT_EQ(observer->calls, 2u);
+        EXPECT_FLOAT_EQ(observer->first, 6.0f);
+        EXPECT_FLOAT_EQ(observer->last, 10.0f);
+        EXPECT_FLOAT_EQ(observer->sum, 54.0f);
+    }
 }
 
 TEST_F(GraphJitRuntimeFixture, MultipleSampleDetachBranchesShareProducerHomeAndFallbackCopy)
@@ -1242,8 +1301,8 @@ TEST_F(GraphJitRuntimeFixture, ProjectedSampleDetachFeedback)
     }
     auto const detach_region =
         *detached->routed_contributions.front().detach_region;
-    ASSERT_LT(detach_region, analysis->schedule.regions.size());
-    auto const& region = analysis->schedule.regions[detach_region];
+    ASSERT_LT(detach_region, analysis->schedule.topology.regions.size());
+    auto const& region = analysis->schedule.topology.regions[detach_region];
     EXPECT_TRUE(region.cyclic);
     EXPECT_EQ(region.maximum_block_size, 4u);
     EXPECT_EQ(region.scc_feedback_latency, 4u);

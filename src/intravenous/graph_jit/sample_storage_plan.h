@@ -417,6 +417,7 @@ struct SampleStoragePlan {
 struct SampleStorageConnections {
     ConnectionAnalysisPlan const& analysis;
     std::span<SampleConnectionPlan const> sample_connections = analysis.sample_connections;
+    TickCallbackOrder const& order = analysis.schedule.callback_order;
 };
 
 // Pure host-side storage-representation planning. Producer-group decisions are

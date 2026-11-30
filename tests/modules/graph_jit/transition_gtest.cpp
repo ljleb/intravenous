@@ -1003,6 +1003,9 @@ TEST_F(GraphJitRuntimeFixture, CutoverTransfersSampleOutputWindowIntoSteadyCarry
     EXPECT_EQ(
         specialized.compiled_graph->root_operations.transition_tick_block,
         nullptr);
+    EXPECT_FALSE(specialized.compiled_graph->realtime_port_state_realizations.sample_states.empty());
+    EXPECT_TRUE(specialized.compiled_graph->cutover->transition_realizations.sample_states.empty());
+    EXPECT_TRUE(specialized.compiled_graph->cutover->transition_realizations.event_states.empty());
     EXPECT_TRUE(
         specialized.compiled_graph->cutover->state_transition
             .sample_expiry_cursors.empty());
@@ -2778,6 +2781,7 @@ TEST_F(GraphJitRuntimeFixture, CompatibleCodeReplacesSteadyCodeOfGenerationWithT
     ASSERT_TRUE(cutover.compiled_graph->cutover);
     ASSERT_NE(
         cutover.compiled_graph->root_operations.transition_tick_block, nullptr);
+    EXPECT_FALSE(cutover.compiled_graph->cutover->transition_realizations.sample_states.empty());
     ASSERT_GT(
         cutover.compiled_graph->node_layout.storage_size,
         cutover.compiled_graph->node_layout.steady_storage_size);
@@ -2845,6 +2849,89 @@ TEST_F(GraphJitRuntimeFixture, RewiredComposedInputReadsItsLatentSourceFinalValu
             return 0.5f * latent + 0.5f * right;
         },
         440);
+}
+
+TEST_F(GraphJitRuntimeFixture, SharedCompositionSourceKeepsEachChannelsHistoryAcrossRewire)
+{
+    auto const base = configured_module_graph(
+        *revision, "iv.test.graph_jit.state_context.shared_composition_rewire_module");
+    ASSERT_TRUE(base);
+    std::vector<iv::NodeBundleHandle> sources;
+    std::optional<iv::NodeBundleHandle> probe;
+    for (iv::NodeBundleHandle handle = 0; handle < base->node_bundles.size(); ++handle) {
+        auto const& bundle = base->node_bundles.bundle(handle);
+        if (!bundle.is_concrete()) continue;
+        if (bundle.sample_output_count() != 0) sources.push_back(handle);
+        if (bundle.sample_input_count() != 0) probe = handle;
+    }
+    ASSERT_EQ(sources.size(), 3u);
+    ASSERT_TRUE(probe);
+
+    // Two source channels contribute to a mono sum. A stereo destination
+    // duplicates the sum, so both rows use the same composition sources.
+    auto summed_connection = [&](std::size_t source, iv::ChannelTypeId target_type,
+                                 std::vector<iv::SampleInputChannelId> target_channels) {
+        return iv::ConfiguredSampleConnection{
+            .source_type = iv::ChannelTypeId::mono,
+            .source_channels = {{.channel = {sources[source], 0, 0}},
+                                {.channel = {sources[source], 0, 1}}},
+            .target_type = target_type,
+            .target_channels = std::move(target_channels),
+        };
+    };
+    auto graph_with = [&](std::vector<iv::ConfiguredSampleConnection> connections) {
+        auto graph = std::make_shared<iv::ConfiguredGraph>(*base);
+        graph->connections = iv::GraphBuilderConnections::from_configured_connections(connections, {});
+        return graph;
+    };
+    auto const successor = graph_with({
+        summed_connection(2, iv::ChannelTypeId::stereo, {{*probe, 0, 0}, {*probe, 0, 1}}),
+    });
+    auto const merged_predecessor = graph_with({
+        summed_connection(0, iv::ChannelTypeId::stereo, {{*probe, 0, 0}, {*probe, 0, 1}}),
+    });
+    auto const split_predecessor = graph_with({
+        summed_connection(0, iv::ChannelTypeId::mono, {{*probe, 0, 0}}),
+        summed_connection(1, iv::ChannelTypeId::mono, {{*probe, 0, 1}}),
+    });
+    auto const partially_rewired_predecessor = graph_with({
+        summed_connection(0, iv::ChannelTypeId::mono, {{*probe, 0, 0}}),
+        summed_connection(2, iv::ChannelTypeId::mono, {{*probe, 0, 1}}),
+    });
+
+    auto check_edit = [&](std::shared_ptr<iv::ConfiguredGraph const> const& predecessor,
+                          float right_offset, std::uint64_t generation,
+                          std::ptrdiff_t source_suffixes, std::size_t shared_readers) {
+        constexpr std::int64_t cutover = 64;
+        run_across_graph_edit(
+            *jit, definitions, resources, predecessor, successor, generation, cutover, 192,
+            [&](iv::CompiledGraph const& compiled, iv::NodeStorage const& storage,
+                std::int64_t begin) {
+                auto const* state = find_unique_state<StereoHistoryConsumerStateMirror>(
+                    compiled.node_layout, storage);
+                ASSERT_NE(state, nullptr);
+                EXPECT_EQ(state->last_index, static_cast<std::uint64_t>(begin));
+                auto const current = static_cast<float>(2 * begin + 1000);
+                EXPECT_FLOAT_EQ(state->current_left, current);
+                EXPECT_FLOAT_EQ(state->current_right, current + (begin < cutover ? right_offset : 0.0f));
+                if (begin == 0) return;
+                auto const history = static_cast<float>(2 * (begin - 5) + 1000);
+                EXPECT_FLOAT_EQ(state->history_5_left, history);
+                EXPECT_FLOAT_EQ(state->history_5_right, history + (begin == cutover ? right_offset : 0.0f));
+                if (begin == cutover) {
+                    ASSERT_TRUE(compiled.cutover);
+                    auto const& transition = compiled.cutover->state_transition;
+                    EXPECT_EQ(std::ranges::count_if(
+                        transition.sample_transfers, [](auto const& transfer) {
+                            return transfer.composition_source.has_value();
+                        }), source_suffixes);
+                    EXPECT_EQ(transition.shared_sample_composition_readers.size(), shared_readers);
+                }
+            });
+    };
+    check_edit(merged_predecessor, 0.0f, 610, 2, 2);
+    check_edit(split_predecessor, 200000.0f, 612, 4, 0);
+    check_edit(partially_rewired_predecessor, 0.0f, 614, 2, 0);
 }
 
 // A loop of the two event feedback nodes: each sends one trigger per 8-sample

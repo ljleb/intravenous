@@ -55,6 +55,43 @@ struct ConvertedSampleFeedback {
     }
 };
 
+struct StereoFeedbackProducer {
+    static constexpr auto inputs()
+    {
+        return std::array{iv::input<iv::Sample>({"in", "In"}, iv::InputAccess::sequential)};
+    }
+
+    static constexpr auto outputs()
+    {
+        return std::array{iv::output<iv::Sample>({"out", "Out"}, iv::OutputProduction::sequential,
+            {.channel_layout = {
+                .channel_type = iv::ChannelTypeId::stereo,
+                .sample_layout = iv::SampleStreamLayout::interleaved,
+            }})};
+    }
+
+    void tick_block(iv::TickBlockContext<StereoFeedbackProducer> const& ctx) const
+    {
+        auto const input = ctx.input<"in">().block();
+        auto output = ctx.output<"out">();
+        for (std::size_t i = 0; i < ctx.block_size; ++i) {
+            output.value(i, 0) = input[i];
+            output.value(i, 1) = input[i] + 2.0f;
+        }
+    }
+};
+
+void downmixed_sample_feedback_module(iv::GraphBuilder& graph)
+{
+    auto producer = graph.node<"iv.test.graph_jit.state_context.stereo_feedback_producer">();
+    auto feedback = graph.node<"iv.test.graph_jit.state_context.converted_sample_feedback">();
+    auto observer = graph.node<"iv.test.graph_jit.state_context.mono_interleaved_consumer">();
+    producer(feedback);
+    feedback(static_cast<iv::SamplePortRef>(producer).detach(4, iv::Sample{0.0f}));
+    observer(producer);
+    graph.outputs();
+}
+
 struct MonoInterleavedConsumerProbe {
     struct State {
         std::uint64_t calls = 0;
@@ -895,6 +932,20 @@ void revising_tile_rewire_module(iv::GraphBuilder& graph, bool rewired = false)
     graph.outputs();
 }
 
+void shared_composition_rewire_module(iv::GraphBuilder& graph)
+{
+    [[maybe_unused]] auto original =
+        graph.node<"iv.test.graph_jit.state_context.stereo_ramp_source">();
+    [[maybe_unused]] auto offset =
+        graph.node<"iv.test.graph_jit.state_context.offset_stereo_ramp_source">();
+    auto replacement =
+        graph.node<"iv.test.graph_jit.state_context.stereo_ramp_source">();
+    auto probe =
+        graph.node<"iv.test.graph_jit.state_context.stereo_history_consumer">();
+    probe(replacement);
+    graph.outputs();
+}
+
 // The two event feedback nodes in a loop: the first reads the second's
 // triggers, and the second reads the first's back through detach(`latency`).
 void event_feedback_module(iv::GraphBuilder& graph, std::size_t latency = 10)
@@ -909,6 +960,9 @@ void event_feedback_module(iv::GraphBuilder& graph, std::size_t latency = 10)
 IV_MODULE(
     "iv.test.graph_jit.state_context.revising_tile_rewire_module",
     revising_tile_rewire_module, "Revising tile rewire module");
+IV_MODULE(
+    "iv.test.graph_jit.state_context.shared_composition_rewire_module",
+    shared_composition_rewire_module, "Shared composition rewire module");
 IV_MODULE(
     "iv.test.graph_jit.state_context.event_feedback_module",
     event_feedback_module, "Event feedback module");

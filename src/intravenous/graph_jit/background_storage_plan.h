@@ -18,13 +18,6 @@ struct BackgroundEventCountBound {
     BackgroundStoragePlan const& plan, PortStorageIndex storage,
     std::size_t window_size);
 
-// Select immutable source views and derived materializations for every
-// background or mixed-domain connection. No data memory is allocated here;
-// GraphExecutor later realizes these records for a requested range/version.
-std::expected<BackgroundStoragePlan, std::string> build_background_storage_plan(
-    ConnectionAnalysisPlan const& connections,
-    std::span<std::size_t const> normalized_connection_indices);
-
 // Retain the compact runtime binding/operation/replay schedule over the
 // already-selected storage plan, then validate every retained index and order.
 std::expected<void, std::string> finalize_background_runtime_plan(
@@ -49,7 +42,7 @@ std::expected<void, std::string> validate_background_runtime_plan(
 // topology.
 std::expected<void, std::string> finalize_tick_runtime_plan(
     BackgroundEvaluationPlan& plan,
-    SchedulePlan const& schedule,
+    TickRegionTopology const& topology,
     std::size_t maximum_block_size);
 
 std::expected<void, std::string> validate_tick_runtime_plan(

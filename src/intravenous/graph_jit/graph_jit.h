@@ -142,6 +142,9 @@ struct CompiledGraphCutover {
     CompiledGraphRealtimePhase predecessor_phase =
         CompiledGraphRealtimePhase::steady;
     graph_jit::RealtimePortStateTransitionPlan state_transition{};
+    // Present only when transition_tick_block uses a distinct realization.
+    // A cutover that writes straight into steady storage uses the graph's
+    // realtime_port_state_realizations.
     graph_jit::RealtimePortStateRealizations transition_realizations{};
 };
 

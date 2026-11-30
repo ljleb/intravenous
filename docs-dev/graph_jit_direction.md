@@ -858,26 +858,26 @@ Efficiency and observability work that does not change event semantics:
 
 #### Event-connection implementation map
 
-Use these files as the phase boundaries when extending the matrix:
+Use these phase boundaries when extending the matrix:
 
 - [`graph/realtime_port_planning.h`](../src/intravenous/graph/realtime_port_planning.h)
   contains the shared storage-kind vocabulary, data-specific requirement
   records, and pure policy choosers. It must not acquire topology-specific
   lowering logic.
 - [`graph_jit/connection_plan.h`](../src/intravenous/graph_jit/connection_plan.h)
-  and [`connection_plan.cpp`](../src/intravenous/graph_jit/connection_plan.cpp)
+  and [connection analysis in `graph_jit.cpp`](../src/intravenous/graph_jit/graph_jit.cpp#L6340)
   derive logical event connections, producer groups, SCC schedule facts,
   retention requirements, and implementation choices before storage lowering.
 - [`graph_jit/lowering_plan.h`](../src/intravenous/graph_jit/lowering_plan.h)
-  and [`lowering_plan.cpp`](../src/intravenous/graph_jit/lowering_plan.cpp)
+  and [lowering planning in `graph_jit.cpp`](../src/intravenous/graph_jit/graph_jit.cpp#L26254)
   realize event representations and operations, apply explicit capability
   gates, and place work at primitive or region entry/exit scope.
-- [`graph_jit/event_conversion_runtime.h`](../src/intravenous/graph_jit/event_conversion_runtime.h)
-  and [`event_conversion_runtime.cpp`](../src/intravenous/graph_jit/event_conversion_runtime.cpp)
+- [`graph/builder/event_conversion_runtime.h`](../src/intravenous/graph/builder/event_conversion_runtime.h)
+  and [`event_conversion_runtime.cpp`](../src/intravenous/graph/builder/event_conversion_runtime.cpp)
   own bounded conversion, visible-window materialization, and stable merge
   leaves used by generated code.
-- [`graph_jit/event_retention_runtime.h`](../src/intravenous/graph_jit/event_retention_runtime.h)
-  and [`event_retention_runtime.cpp`](../src/intravenous/graph_jit/event_retention_runtime.cpp)
+- [`graph/builder/event_retention_runtime.h`](../src/intravenous/graph/builder/event_retention_runtime.h)
+  and [`event_retention_runtime.cpp`](../src/intravenous/graph/builder/event_retention_runtime.cpp)
   own compact-carry restore/commit, persistent-ring pruning, and feedback suffix
   append behavior.
 - [`node/build_request.h`](../src/intravenous/node/build_request.h) and

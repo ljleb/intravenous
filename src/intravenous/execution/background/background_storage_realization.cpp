@@ -3,7 +3,7 @@
 #include <intravenous/execution/playback_preparation_metrics.h>
 
 #include <intravenous/compat.h>
-#include <intravenous/graph_jit/event_conversion_runtime.h>
+#include <intravenous/graph/builder/event_conversion_runtime.h>
 #include <intravenous/graph_jit/background_storage_plan.h>
 
 #include <algorithm>

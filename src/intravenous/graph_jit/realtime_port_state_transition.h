@@ -65,9 +65,9 @@ struct RealtimePortStateTransition {
         InheritedRealtimePortStateRealization::transition_only_storage;
 };
 
-// Concrete cold descriptor for transferring one recoverable predecessor
-// sample interval into one non-aliased successor steady-storage view. Source
-// views belong to the predecessor NodeStorage; target belongs to the successor.
+// Concrete cold descriptor for populating one Sample window in the successor.
+// Source views belong to the predecessor NodeStorage. The transition index
+// identifies the first semantic state served by this transfer.
 struct SampleRealtimePortStateTransfer {
     std::size_t transition_index = 0;
     // True only when target_storage is a private region appended after the
@@ -108,6 +108,14 @@ struct SampleRealtimePortStateTransfer {
     std::optional<std::size_t> composition_source{};
 };
 
+// An additional reader of a composition suffix whose physical transfer is
+// already present. Its semantic state still needs a binding and validation.
+struct SharedSampleCompositionSuffixReader {
+    std::size_t transfer_index = 0;
+    std::size_t transition_index = 0;
+    std::size_t composition_source = 0;
+};
+
 // Concrete cold descriptor for selecting/converting one predecessor event
 // interval into successor steady or transition storage. Several descriptors
 // may merge disjoint roles or producer contributions into one aggregate.
@@ -144,11 +152,6 @@ struct EventRealtimePortStateTransfer {
     // transfer selects by the source offset and restamps by the difference.
     std::int64_t source_timeline_offset = 0;
     std::int64_t target_timeline_offset = 0;
-    // Cold preparation replaces this with the earliest stored timestamp,
-    // relative to the cutover, of every transfer that appends into the same
-    // physical target. The realtime merge uses that shared origin so every
-    // transfer has one chronological ordering across the cutover boundary.
-    std::int64_t target_order_begin = 0;
 };
 
 // One finite transition-root lifetime measured in the same hidden Sequential
@@ -178,6 +181,9 @@ struct RealtimePortStateTransitionPlan {
     std::vector<RealtimePortStateTransition> sample_states{};
     std::vector<RealtimePortStateTransition> event_states{};
     std::vector<SampleRealtimePortStateTransfer> sample_transfers{};
+    // Sorted by transfer_index during storage realization for Tick lowering.
+    std::vector<SharedSampleCompositionSuffixReader>
+        shared_sample_composition_readers{};
     std::vector<EventRealtimePortStateTransfer> event_transfers{};
     std::vector<SampleRealtimePortStateExpiryCursor> sample_expiry_cursors{};
     std::vector<SampleRealtimePortStateCutoverIndex> sample_cutover_indices{};
@@ -190,8 +196,16 @@ struct RealtimePortStateTransitionPlan {
 // steady prefix is unchanged; plan transfers which still carry the
 // transition_only_storage classification target private regions in its suffix.
 struct RealtimePortStateTransitionStorage {
+    struct SuffixTarget {
+        std::size_t transfer_index = 0;
+        NodeLayout::RegionHandle region;
+    };
+
     NodeLayout node_layout{};
     RealtimePortStateTransitionPlan plan{};
+    // The region handle binds the suffix while the transfer uses byte offsets.
+    std::vector<SuffixTarget> sample_suffix_targets{};
+    std::vector<SuffixTarget> event_suffix_targets{};
 };
 
 // Fully checked cutover program. Construction validates every cold descriptor,
@@ -199,12 +213,23 @@ struct RealtimePortStateTransitionStorage {
 // executor can therefore run the contained transfers without allocation or a
 // recoverable failure path.
 class PreparedRealtimePortStateTransition {
-    RealtimePortStateTransitionPlan plan_{};
+    struct EventTransfer {
+        EventRealtimePortStateTransfer transfer{};
+        // Earliest stored position of any window feeding this target.
+        std::int64_t target_order_begin = 0;
+        bool starts_target = true;
+    };
+
+    std::vector<SampleRealtimePortStateTransfer> sample_transfers_{};
+    std::vector<EventTransfer> event_transfers_{};
+    std::vector<SampleRealtimePortStateCutoverIndex> sample_cutover_indices_{};
     std::size_t previous_storage_size_ = 0;
     std::size_t current_storage_size_ = 0;
 
-    PreparedRealtimePortStateTransition(
-        RealtimePortStateTransitionPlan plan,
+    PreparedRealtimePortStateTransition() = default;
+    static std::expected<std::vector<EventTransfer>, std::string>
+    prepare_event_transfers(
+        RealtimePortStateTransitionPlan& plan,
         std::size_t previous_storage_size,
         std::size_t current_storage_size);
 
@@ -229,10 +254,6 @@ public:
     PreparedRealtimePortStateTransition& operator=(
         PreparedRealtimePortStateTransition const&) = delete;
 
-    [[nodiscard]] RealtimePortStateTransitionPlan const& plan() const noexcept
-    {
-        return plan_;
-    }
 };
 
 [[nodiscard]] std::expected<RealtimePortStateTransitionPlan, std::string>
@@ -274,9 +295,11 @@ plan_fresh_sample_storage_values(
 // materialization can be reconstructed during the prepared cutover. Direct,
 // materialized, and composed successor callback views can then be mirrored into
 // the suffix by transition lowering. A rewired source of a composed input that
-// stays in steady storage gets its own source suffix
-// (SampleRealtimePortStateTransfer::composition_source), and a transition-only
-// event state gets a suffix ring, empty for a window that inherits nothing.
+// stays in steady storage gets a source suffix
+// (SampleRealtimePortStateTransfer::composition_source). Readers with identical
+// predecessor and successor storage views and transfer windows share it.
+// A transition-only event state gets a suffix ring, empty for a window that
+// inherits nothing.
 [[nodiscard]] std::expected<RealtimePortStateTransitionStorage, std::string>
 realize_realtime_port_state_transition_storage(
     NodeLayout steady_layout,

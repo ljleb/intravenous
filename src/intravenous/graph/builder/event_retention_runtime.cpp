@@ -1,4 +1,4 @@
-#include <intravenous/graph_jit/event_retention_runtime.h>
+#include <intravenous/graph/builder/event_retention_runtime.h>
 
 #include <algorithm>
 #include <cstddef>

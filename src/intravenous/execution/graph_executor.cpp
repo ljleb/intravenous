@@ -633,18 +633,10 @@ void GraphExecutor::ExecutionGeneration::prepare_realtime_migration_from(
             throw std::runtime_error("observation cutover cannot preserve the previous Sequential port state");
         }
     }
-    auto prepared_transition =
-        graph_jit::prepare_realtime_port_state_transfers(
-            std::move(*transition),
-            previous.realtime.storage.buffer(),
-            realtime.storage.buffer());
-    if (!prepared_transition) {
-        throw std::runtime_error(
-            "GraphExecutor could not prepare realtime port-state cutover: "
-            + std::move(prepared_transition.error()));
-    }
-    if (graph->specialization.sample_rate == previous.graph->specialization.sample_rate) {
-        std::vector<NodeBundlePortId> inherited_outputs;
+    auto const same_sample_rate =
+        graph->specialization.sample_rate == previous.graph->specialization.sample_rate;
+    std::vector<NodeBundlePortId> inherited_outputs;
+    if (same_sample_rate) {
         std::vector<NodeBundlePortId> incomplete_outputs;
         auto const& requirements = graph->realtime_port_state_requirements.states;
         auto collect = [&](auto const& states) {
@@ -657,11 +649,23 @@ void GraphExecutor::ExecutionGeneration::prepare_realtime_migration_from(
                 outputs.push_back(requirement.configured_port);
             }
         };
-        collect(prepared_transition->plan().sample_states);
-        collect(prepared_transition->plan().event_states);
+        collect(transition->sample_states);
+        collect(transition->event_states);
         std::erase_if(inherited_outputs, [&](auto const& port) {
             return std::ranges::contains(incomplete_outputs, port);
         });
+    }
+    auto prepared_transition =
+        graph_jit::prepare_realtime_port_state_transfers(
+            std::move(*transition),
+            previous.realtime.storage.buffer(),
+            realtime.storage.buffer());
+    if (!prepared_transition) {
+        throw std::runtime_error(
+            "GraphExecutor could not prepare realtime port-state cutover: "
+            + std::move(prepared_transition.error()));
+    }
+    if (same_sample_rate) {
         realtime.tick_invocation.prepare_recording_transfer_from(
             previous.realtime.tick_invocation, graph->background_evaluation_plan, inherited_outputs);
     }

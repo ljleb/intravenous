@@ -431,7 +431,7 @@ TEST_F(GraphJitRuntimeFixture, DirectEventFlow)
             direct_event_group.storage_requirements).kind,
         iv::RealtimeBufferStorageKind::transient_stack);
     EXPECT_EQ(direct_event_group.sources.size(), 1u);
-    EXPECT_EQ(direct_event_group.connection_indices.size(), 1u);
+    EXPECT_EQ(direct_event_group.connections.size(), 1u);
 
     auto direct_event = compile_graph(direct_event_graph, 123);
     ASSERT_TRUE(direct_event.succeeded())
@@ -555,15 +555,18 @@ TEST_F(GraphJitRuntimeFixture, FeedForwardEventFanInMergesSlicedSourcesAndFansOu
     }
     ASSERT_EQ(probes.size(), 2u);
 
-    compiled.compiled_graph->root_operations.tick_block(
-        storage.buffer().data(), &empty_tick_invocation, index(0), 64);
-    for (auto const* probe : probes) {
-        ASSERT_NE(probe, nullptr);
-        EXPECT_EQ(probe->calls, 1u);
-        EXPECT_EQ(probe->event_count, 10u);
-        EXPECT_EQ(probe->trigger_count, 10u);
-        EXPECT_EQ(probe->first_time, 3u);
-        EXPECT_EQ(probe->last_time, 63u);
+    for (std::int64_t block = 0; block < 2; ++block) {
+        auto const begin = block * 64;
+        compiled.compiled_graph->root_operations.tick_block(
+            storage.buffer().data(), &empty_tick_invocation, index(begin), 64);
+        for (auto const* probe : probes) {
+            ASSERT_NE(probe, nullptr);
+            EXPECT_EQ(probe->calls, block + 1);
+            EXPECT_EQ(probe->event_count, 10u);
+            EXPECT_EQ(probe->trigger_count, 10u);
+            EXPECT_EQ(probe->first_time, begin + 3);
+            EXPECT_EQ(probe->last_time, begin + 63);
+        }
     }
 }
 
@@ -1193,7 +1196,12 @@ TEST_F(GraphJitRuntimeFixture, ConvertedEventFanout)
             converted_event_group.storage_requirements, cost_model).kind,
         iv::RealtimeBufferStorageKind::full_node_storage);
     EXPECT_TRUE(converted_event_group.requires_invocation_aggregate);
-    ASSERT_EQ(converted_event_group.connection_indices.size(), 2u);
+    ASSERT_EQ(converted_event_group.connections.size(), 2u);
+    for (auto const& [connection_index, target_indices] : converted_event_group.connections) {
+        auto const& connection = converted_event_analysis->event_connections.at(connection_index);
+        ASSERT_EQ(target_indices.size(), 1u);
+        EXPECT_EQ(connection.target_plans.at(target_indices.front()).target, connection.targets.front());
+    }
     for (auto const& connection : converted_event_analysis->event_connections) {
         EXPECT_EQ(connection.source_type, iv::EventTypeId::midi);
         EXPECT_EQ(connection.target_type, iv::EventTypeId::trigger);

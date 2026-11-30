@@ -261,9 +261,9 @@ add_library(intravenous_graph_builder OBJECT
     graph/builder/node_refs.cpp
     graph/builder/state.cpp
     graph/reflected_node_description.cpp
-    graph_jit/activity_runtime.cpp
-    graph_jit/event_conversion_runtime.cpp
-    graph_jit/event_retention_runtime.cpp
+    graph/builder/activity_runtime.cpp
+    graph/builder/event_conversion_runtime.cpp
+    graph/builder/event_retention_runtime.cpp
     module/builder_session.cpp
     module/package_definitions.cpp
     module/source_annotations.cpp
@@ -384,24 +384,6 @@ add_library(intravenous_graph_jit OBJECT
     execution/storage/realtime_persisted_state.cpp
     execution/tick_invocation_frame.cpp
     execution/tick_materialization_snapshot.cpp
-    graph_jit/connection_plan.cpp
-    graph_jit/bundle_migration.cpp
-    graph_jit/connections/port_group_plan.cpp
-    graph_jit/connections/realtime_schedule_plan.cpp
-    graph_jit/background_storage_plan.cpp
-    graph_jit/lowering.cpp
-    graph_jit/lowering/event_port_plan.cpp
-    graph_jit/lowering/sample_port_plan.cpp
-    graph_jit/lowering_plan.cpp
-    graph_jit/port_realization.cpp
-    graph_jit/realtime_root.cpp
-    graph_jit/realtime/root_plan.cpp
-    graph_jit/realtime_code_compatibility.cpp
-    graph_jit/realtime_port_state_transition.cpp
-    graph_jit/region_specialization.cpp
-    graph_jit/region_specialization_emit.cpp
-    graph_jit/sample_storage_plan.cpp
-    graph_jit/transient_arena_plan.cpp
 )
 iv_configure_intravenous_target(intravenous_graph_jit PUBLIC)
 target_include_directories(intravenous_graph_jit PRIVATE ${LLVM_INCLUDE_DIRS})

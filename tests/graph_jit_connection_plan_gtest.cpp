@@ -1255,7 +1255,9 @@ TEST(GraphJitConnectionPlan, NamedPortsKeepTheirMigrationIdentityWhenIndicesMove
         auto topology = graph_jit::detail::ConnectionTopology::build(
             graph, *realization, 64, {}, {}, identities);
         if (!topology) return std::unexpected(topology.error());
-        return std::move(*topology).build_analysis_plan({}, {});
+        auto scheduled = std::move(*topology).schedule_tick({}, {});
+        if (!scheduled) return std::unexpected(scheduled.error());
+        return graph_jit::detail::plan_background_bindings(std::move(*scheduled));
     };
     auto const before = make_plan.operator()<false>();
     ASSERT_TRUE(before) << before.error();
@@ -1343,15 +1345,15 @@ TEST(GraphJitConnectionPlan, DerivesScheduleTemporalRequirementsAndProducerPolic
         plan->dependencies[0].data,
         graph_jit::detail::PlannedConnectionData::sample);
 
-    ASSERT_EQ(plan->schedule.regions.size(), 2u);
-    ASSERT_EQ(plan->schedule.region_order.size(), 2u);
-    EXPECT_FALSE(plan->schedule.regions[plan->schedule.region_order[0]].cyclic);
-    EXPECT_FALSE(plan->schedule.regions[plan->schedule.region_order[1]].cyclic);
-    ASSERT_TRUE(plan->schedule.bundle_execution_position[first_handle]);
-    ASSERT_TRUE(plan->schedule.bundle_execution_position[second_handle]);
+    ASSERT_EQ(plan->schedule.topology.regions.size(), 2u);
+    ASSERT_EQ(plan->schedule.callback_order.region_order.size(), 2u);
+    EXPECT_FALSE(plan->schedule.topology.regions[plan->schedule.callback_order.region_order[0]].cyclic);
+    EXPECT_FALSE(plan->schedule.topology.regions[plan->schedule.callback_order.region_order[1]].cyclic);
+    ASSERT_TRUE(plan->schedule.callback_order.bundle_execution_position[first_handle]);
+    ASSERT_TRUE(plan->schedule.callback_order.bundle_execution_position[second_handle]);
     EXPECT_LT(
-        *plan->schedule.bundle_execution_position[first_handle],
-        *plan->schedule.bundle_execution_position[second_handle]);
+        *plan->schedule.callback_order.bundle_execution_position[first_handle],
+        *plan->schedule.callback_order.bundle_execution_position[second_handle]);
 
     auto const internal = std::ranges::find_if(
         plan->sample_connections,
@@ -1393,7 +1395,10 @@ TEST(GraphJitConnectionPlan, DerivesScheduleTemporalRequirementsAndProducerPolic
         RealtimeBufferStorageKind::stack_with_persistent_carry);
 
     EXPECT_EQ(group->storage_requirements.current_block_frames, 64u);
-    EXPECT_TRUE(group->live_interval.crosses_kernel_invocations);
+    auto const group_index = static_cast<std::size_t>(std::distance(
+        plan->sample_producer_groups.begin(), group));
+    EXPECT_TRUE(plan->schedule.callback_order
+        .sample_producer_lifetimes.at(group_index).crosses_kernel_invocations);
 }
 
 TEST(GraphJitConnectionPlan, GroupsOneCompatibleReadyFrontierWithoutHidingDependencies)
@@ -1402,8 +1407,8 @@ TEST(GraphJitConnectionPlan, GroupsOneCompatibleReadyFrontierWithoutHidingDepend
     GraphBuilder graph;
     auto input = iv::programmatic::declare_input(graph, "in", {"In"});
     auto first_source = details::configure_concrete_node<PlainSamplePass>(graph);
-    auto second_source = details::configure_concrete_node<PlainSamplePass>(graph);
     auto first_target = details::configure_concrete_node<PlainSamplePass>(graph);
+    auto second_source = details::configure_concrete_node<PlainSamplePass>(graph);
     auto second_target = details::configure_concrete_node<PlainSamplePass>(graph);
     auto const first_source_handle = first_source.node_bundle_handle();
     auto const second_source_handle = second_source.node_bundle_handle();
@@ -1429,30 +1434,59 @@ TEST(GraphJitConnectionPlan, GroupsOneCompatibleReadyFrontierWithoutHidingDepend
         configured, 64, std::span<std::size_t const>{classes});
     ASSERT_TRUE(plan.has_value()) << (plan ? std::string{} : plan.error());
 
-    ASSERT_EQ(plan->schedule.ready_groups.size(), 2u);
-    ASSERT_EQ(plan->schedule.ready_groups[0].size(), 2u);
-    ASSERT_EQ(plan->schedule.ready_groups[1].size(), 2u);
+    ASSERT_EQ(plan->schedule.callback_order.ready_groups.size(), 2u);
+    ASSERT_EQ(plan->schedule.callback_order.ready_groups[0].size(), 2u);
+    ASSERT_EQ(plan->schedule.callback_order.ready_groups[1].size(), 2u);
     auto bundles_in = [&](std::vector<std::size_t> const& group) {
         std::vector<NodeBundleHandle> result;
         for (auto const region : group) {
-            EXPECT_LT(region, plan->schedule.regions.size());
-            if (region >= plan->schedule.regions.size()) continue;
-            EXPECT_EQ(plan->schedule.regions[region].execution_order.size(), 1u);
-            if (plan->schedule.regions[region].execution_order.empty()) continue;
+            EXPECT_LT(region, plan->schedule.topology.regions.size());
+            if (region >= plan->schedule.topology.regions.size()) continue;
+            EXPECT_EQ(plan->schedule.topology.regions[region].execution_order.size(), 1u);
+            if (plan->schedule.topology.regions[region].execution_order.empty()) continue;
             result.push_back(
-                plan->schedule.regions[region].execution_order.front());
+                plan->schedule.topology.regions[region].execution_order.front());
         }
         std::ranges::sort(result);
         return result;
     };
     EXPECT_EQ(
-        bundles_in(plan->schedule.ready_groups[0]),
+        bundles_in(plan->schedule.callback_order.ready_groups[0]),
         (std::vector<NodeBundleHandle>{
             first_source_handle, second_source_handle}));
     EXPECT_EQ(
-        bundles_in(plan->schedule.ready_groups[1]),
+        bundles_in(plan->schedule.callback_order.ready_groups[1]),
         (std::vector<NodeBundleHandle>{
             first_target_handle, second_target_handle}));
+
+    auto const connections = plan->sample_connections.data();
+    auto const regions = plan->schedule.topology.regions.data();
+    auto const dependencies = plan->schedule.topology.region_successors.data();
+    auto const& groups = plan->sample_producer_groups;
+    auto producer = std::ranges::find_if(groups, [&](auto const& group) {
+        return group.source_port && group.source_port->node_bundle_handle == first_source_handle;
+    });
+    ASSERT_NE(producer, groups.end());
+    auto const producer_index = static_cast<std::size_t>(std::distance(groups.begin(), producer));
+    auto const& batched_order = plan->schedule.callback_order;
+    auto const batched_lifetime = batched_order.sample_producer_lifetimes.at(producer_index);
+    auto const scalar = build_connection_analysis_plan(configured, 64);
+    ASSERT_TRUE(scalar) << scalar.error();
+
+    auto candidate = graph_jit::detail::plan_tick_callback_order(plan->schedule.topology, {});
+    ASSERT_TRUE(candidate) << candidate.error();
+    EXPECT_TRUE(candidate->sample_producer_lifetimes.empty());
+    graph_jit::detail::plan_producer_live_intervals(*plan, *candidate);
+
+    auto const& scalar_order = scalar->schedule.callback_order;
+    EXPECT_EQ(candidate->ready_groups, scalar_order.ready_groups);
+    EXPECT_EQ(candidate->bundle_execution_position, scalar_order.bundle_execution_position);
+    EXPECT_EQ(candidate->execution_step_count, scalar_order.execution_step_count);
+    EXPECT_EQ(plan->sample_connections.data(), connections);
+    EXPECT_EQ(plan->schedule.topology.regions.data(), regions);
+    EXPECT_EQ(plan->schedule.topology.region_successors.data(), dependencies);
+    EXPECT_LT(candidate->sample_producer_lifetimes.at(producer_index).end, batched_lifetime.end);
+    EXPECT_EQ(batched_order.sample_producer_lifetimes.at(producer_index).end, batched_lifetime.end);
 }
 
 TEST(GraphJitConnectionPlan, EarlyTickKeepsIndependentBranchesAndSharesTransferredOutputs)
@@ -1489,7 +1523,7 @@ TEST(GraphJitConnectionPlan, EarlyTickKeepsIndependentBranchesAndSharesTransferr
     ASSERT_TRUE(plan.has_value()) << (plan ? std::string{} : plan.error());
     auto const& schedule = plan->schedule;
     auto runs_ahead = [&](auto const& ref) {
-        return schedule.regions[schedule.bundle_to_region[ref.node_bundle_handle()].value()].run_ahead;
+        return schedule.topology.regions[schedule.topology.bundle_to_region[ref.node_bundle_handle()].value()].run_ahead;
     };
     EXPECT_TRUE(runs_ahead(early));
     EXPECT_TRUE(runs_ahead(early_tail));
@@ -1503,16 +1537,16 @@ TEST(GraphJitConnectionPlan, EarlyTickKeepsIndependentBranchesAndSharesTransferr
         (std::vector<SampleOutputChannelId>{{early_tail.node_bundle_handle(), 0, 0}}));
     EXPECT_EQ(schedule.early_event_outputs,
         (std::vector<EventOutputPortId>{{early_events.node_bundle_handle(), 0}}));
-    ASSERT_LT(schedule.early_ready_groups, schedule.ready_groups.size());
-    EXPECT_EQ(schedule.early_execution_steps, 3u);
-    for (std::size_t group = 0; group < schedule.ready_groups.size(); ++group) {
-        for (auto const region : schedule.ready_groups[group])
-            EXPECT_EQ(schedule.regions[region].run_ahead, group < schedule.early_ready_groups);
+    ASSERT_LT(schedule.callback_order.early_ready_groups, schedule.callback_order.ready_groups.size());
+    EXPECT_EQ(schedule.callback_order.early_execution_steps, 3u);
+    for (std::size_t group = 0; group < schedule.callback_order.ready_groups.size(); ++group) {
+        for (auto const region : schedule.callback_order.ready_groups[group])
+            EXPECT_EQ(schedule.topology.regions[region].run_ahead, group < schedule.callback_order.early_ready_groups);
     }
-    EXPECT_LT(schedule.bundle_execution_position[early_tail.node_bundle_handle()].value(),
-        schedule.early_execution_steps);
-    EXPECT_GE(schedule.bundle_execution_position[independent_live.node_bundle_handle()].value(),
-        schedule.early_execution_steps);
+    EXPECT_LT(schedule.callback_order.bundle_execution_position[early_tail.node_bundle_handle()].value(),
+        schedule.callback_order.early_execution_steps);
+    EXPECT_GE(schedule.callback_order.bundle_execution_position[independent_live.node_bundle_handle()].value(),
+        schedule.callback_order.early_execution_steps);
 }
 
 TEST(GraphJitConnectionPlan, LiveRequirementFollowsRecordingsTockAndFeedback)
@@ -1550,7 +1584,7 @@ TEST(GraphJitConnectionPlan, LiveRequirementFollowsRecordingsTockAndFeedback)
     ASSERT_TRUE(plan.has_value()) << (plan ? std::string{} : plan.error());
     auto const& schedule = plan->schedule;
     auto region = [&](auto const& ref) -> auto const& {
-        return schedule.regions[schedule.bundle_to_region[ref.node_bundle_handle()].value()];
+        return schedule.topology.regions[schedule.topology.bundle_to_region[ref.node_bundle_handle()].value()];
     };
     EXPECT_TRUE(region(reader).run_ahead);
     EXPECT_TRUE(region(writer).run_ahead);
@@ -1598,12 +1632,12 @@ TEST(GraphJitConnectionPlan, GroupsCompatibleCyclicRegionsInExecutionPhaseOrder)
         configured, 64, std::span<std::size_t const>{classes});
     ASSERT_TRUE(plan.has_value()) << (plan ? std::string{} : plan.error());
 
-    ASSERT_EQ(plan->schedule.regions.size(), 2u);
-    ASSERT_EQ(plan->schedule.ready_groups.size(), 1u);
-    ASSERT_EQ(plan->schedule.ready_groups.front().size(), 2u);
-    for (auto const region_index : plan->schedule.ready_groups.front()) {
-        ASSERT_LT(region_index, plan->schedule.regions.size());
-        auto const& region = plan->schedule.regions[region_index];
+    ASSERT_EQ(plan->schedule.topology.regions.size(), 2u);
+    ASSERT_EQ(plan->schedule.callback_order.ready_groups.size(), 1u);
+    ASSERT_EQ(plan->schedule.callback_order.ready_groups.front().size(), 2u);
+    for (auto const region_index : plan->schedule.callback_order.ready_groups.front()) {
+        ASSERT_LT(region_index, plan->schedule.topology.regions.size());
+        auto const& region = plan->schedule.topology.regions[region_index];
         EXPECT_TRUE(region.cyclic);
         EXPECT_TRUE(region.run_ahead);
         EXPECT_EQ(region.maximum_block_size, 1u);
@@ -1611,18 +1645,18 @@ TEST(GraphJitConnectionPlan, GroupsCompatibleCyclicRegionsInExecutionPhaseOrder)
         ASSERT_EQ(region.execution_order.size(), 2u);
     }
 
-    ASSERT_TRUE(plan->schedule.bundle_execution_position[first_head_handle]);
-    ASSERT_TRUE(plan->schedule.bundle_execution_position[second_head_handle]);
-    ASSERT_TRUE(plan->schedule.bundle_execution_position[first_tail_handle]);
-    ASSERT_TRUE(plan->schedule.bundle_execution_position[second_tail_handle]);
+    ASSERT_TRUE(plan->schedule.callback_order.bundle_execution_position[first_head_handle]);
+    ASSERT_TRUE(plan->schedule.callback_order.bundle_execution_position[second_head_handle]);
+    ASSERT_TRUE(plan->schedule.callback_order.bundle_execution_position[first_tail_handle]);
+    ASSERT_TRUE(plan->schedule.callback_order.bundle_execution_position[second_tail_handle]);
     EXPECT_EQ(
-        *plan->schedule.bundle_execution_position[first_head_handle], 0u);
+        *plan->schedule.callback_order.bundle_execution_position[first_head_handle], 0u);
     EXPECT_EQ(
-        *plan->schedule.bundle_execution_position[second_head_handle], 1u);
+        *plan->schedule.callback_order.bundle_execution_position[second_head_handle], 1u);
     EXPECT_EQ(
-        *plan->schedule.bundle_execution_position[first_tail_handle], 2u);
+        *plan->schedule.callback_order.bundle_execution_position[first_tail_handle], 2u);
     EXPECT_EQ(
-        *plan->schedule.bundle_execution_position[second_tail_handle], 3u);
+        *plan->schedule.callback_order.bundle_execution_position[second_tail_handle], 3u);
 }
 
 TEST(GraphJitConnectionPlan, FeedbackCarryIsScopedToItsCyclicRegion)
@@ -1641,8 +1675,8 @@ TEST(GraphJitConnectionPlan, FeedbackCarryIsScopedToItsCyclicRegion)
     auto configured = std::move(graph).finish();
     auto plan = build_connection_analysis_plan(configured, 64);
     ASSERT_TRUE(plan.has_value()) << (plan ? std::string{} : plan.error());
-    ASSERT_EQ(plan->schedule.regions.size(), 1u);
-    ASSERT_TRUE(plan->schedule.regions.front().cyclic);
+    ASSERT_EQ(plan->schedule.topology.regions.size(), 1u);
+    ASSERT_TRUE(plan->schedule.topology.regions.front().cyclic);
 
     // The scheduler's own SchedulePlan, not a hand-built one, must give the
     // feedback carry its region scope. Otherwise the carry silently restores
@@ -1996,14 +2030,14 @@ TEST(GraphJitConnectionPlan, ConstantProducerUsesImmutableStorageAcrossInputHist
         << (connections ? std::string{} : connections.error());
     ASSERT_EQ(connections->sample_connections.size(), 1u);
     ASSERT_EQ(
-        connections->schedule.callback_elided.size(),
+        connections->schedule.topology.callback_elided.size(),
         configured.node_bundles.size());
-    EXPECT_EQ(connections->schedule.callback_elided[source_handle], 1u);
+    EXPECT_EQ(connections->schedule.topology.callback_elided[source_handle], 1u);
     EXPECT_FALSE(
-        connections->schedule.bundle_execution_position[source_handle]);
-    ASSERT_TRUE(connections->schedule.bundle_execution_position[sink_handle]);
+        connections->schedule.callback_order.bundle_execution_position[source_handle]);
+    ASSERT_TRUE(connections->schedule.callback_order.bundle_execution_position[sink_handle]);
     EXPECT_EQ(
-        *connections->schedule.bundle_execution_position[sink_handle], 0u);
+        *connections->schedule.callback_order.bundle_execution_position[sink_handle], 0u);
 
     auto const group = std::ranges::find_if(
         connections->sample_producer_groups,
@@ -2014,8 +2048,9 @@ TEST(GraphJitConnectionPlan, ConstantProducerUsesImmutableStorageAcrossInputHist
     ASSERT_NE(group, connections->sample_producer_groups.end());
     auto const group_index = static_cast<std::size_t>(std::distance(
         connections->sample_producer_groups.begin(), group));
-    EXPECT_EQ(group->live_interval.begin, 0u);
-    EXPECT_EQ(group->live_interval.end, 0u);
+    auto const& live = connections->schedule.callback_order.sample_producer_lifetimes.at(group_index);
+    EXPECT_EQ(live.begin, 0u);
+    EXPECT_EQ(live.end, 0u);
     auto const value = sample_value_bytes(Sample{0.375f});
     std::array constant_producers{
         graph_jit::detail::SampleConstantProducerRequest{
@@ -2076,11 +2111,11 @@ TEST(GraphJitConnectionPlan, BackgroundConsumerKeepsStaticProducerCallbackSchedu
     ASSERT_TRUE(connections.has_value())
         << (connections ? std::string{} : connections.error());
     ASSERT_EQ(
-        connections->schedule.callback_elided.size(),
+        connections->schedule.topology.callback_elided.size(),
         configured.node_bundles.size());
-    EXPECT_EQ(connections->schedule.callback_elided[source_handle], 0u);
+    EXPECT_EQ(connections->schedule.topology.callback_elided[source_handle], 0u);
     EXPECT_TRUE(
-        connections->schedule.bundle_execution_position[source_handle]);
+        connections->schedule.callback_order.bundle_execution_position[source_handle]);
 }
 
 TEST(GraphJitConnectionPlan, EqualizesChannelsInsideComposedSampleInput)
@@ -2179,10 +2214,10 @@ TEST(GraphJitConnectionPlan, EqualizesChannelsInsideComposedSampleInput)
     EXPECT_EQ(aliases[1].representation_channel, 0u);
     EXPECT_EQ(aliases[1].frame_delay, 2u);
 
-    ASSERT_LT(sink_handle, plan->schedule.bundle_execution_position.size());
-    ASSERT_TRUE(plan->schedule.bundle_execution_position[sink_handle].has_value());
+    ASSERT_LT(sink_handle, plan->schedule.callback_order.bundle_execution_position.size());
+    ASSERT_TRUE(plan->schedule.callback_order.bundle_execution_position[sink_handle].has_value());
     auto const sink_position =
-        *plan->schedule.bundle_execution_position[sink_handle];
+        *plan->schedule.callback_order.bundle_execution_position[sink_handle];
     EXPECT_GE(
         storage->representations[aliases[0].representation].live_interval.end,
         sink_position);
@@ -2550,11 +2585,11 @@ TEST(GraphJitConnectionPlan, PreservesMixedDetachedAndOrdinaryTiledSources)
     ASSERT_EQ(storage->feedback_timelines.size(), 1u);
     ASSERT_EQ(storage->compositions.size(), 1u);
     ASSERT_TRUE(storage->compositions.front().before_execution_position);
-    ASSERT_LT(state_handle, analysis->schedule.bundle_execution_position.size());
-    ASSERT_TRUE(analysis->schedule.bundle_execution_position[state_handle]);
+    ASSERT_LT(state_handle, analysis->schedule.callback_order.bundle_execution_position.size());
+    ASSERT_TRUE(analysis->schedule.callback_order.bundle_execution_position[state_handle]);
     EXPECT_EQ(
         *storage->compositions.front().before_execution_position,
-        *analysis->schedule.bundle_execution_position[state_handle]);
+        *analysis->schedule.callback_order.bundle_execution_position[state_handle]);
 }
 
 TEST(GraphJitConnectionPlan, PreservesDifferentDetachLatenciesPerTiledChannel)
@@ -2591,10 +2626,10 @@ TEST(GraphJitConnectionPlan, PreservesDifferentDetachLatenciesPerTiledChannel)
     std::ranges::sort(detach_latencies);
     EXPECT_EQ(detach_latencies, (std::vector<std::size_t>{3u, 7u}));
 
-    auto const region = analysis->schedule.bundle_to_region[state_handle];
+    auto const region = analysis->schedule.topology.bundle_to_region[state_handle];
     ASSERT_TRUE(region.has_value());
-    ASSERT_LT(*region, analysis->schedule.regions.size());
-    EXPECT_EQ(analysis->schedule.regions[*region].maximum_block_size, 2u);
+    ASSERT_LT(*region, analysis->schedule.topology.regions.size());
+    EXPECT_EQ(analysis->schedule.topology.regions[*region].maximum_block_size, 2u);
 
     auto storage = graph_jit::detail::build_sample_storage_plan({*analysis}, 64);
     ASSERT_TRUE(storage.has_value())
@@ -2779,8 +2814,8 @@ TEST(GraphJitConnectionPlan, DerivesSampleDetachExecutionRegion)
     // resolved value geometry.
     EXPECT_FALSE(detached->detach_initial_value.has_value());
     ASSERT_TRUE(detached->detach_region.has_value());
-    ASSERT_LT(*detached->detach_region, plan->schedule.regions.size());
-    auto const& region = plan->schedule.regions[*detached->detach_region];
+    ASSERT_LT(*detached->detach_region, plan->schedule.topology.regions.size());
+    auto const& region = plan->schedule.topology.regions[*detached->detach_region];
     EXPECT_TRUE(region.cyclic);
     EXPECT_EQ(region.maximum_block_size, 4u);
     EXPECT_EQ(region.scc_feedback_latency, 4u);
@@ -2812,10 +2847,10 @@ TEST(GraphJitConnectionPlan, RetainsPersistedCaptureSccInvocationBounds)
     auto plan = build_connection_analysis_plan(configured, 64);
     ASSERT_TRUE(plan.has_value()) << (plan ? std::string{} : plan.error());
 
-    ASSERT_LT(persisted_handle, plan->schedule.bundle_to_region.size());
-    ASSERT_TRUE(plan->schedule.bundle_to_region[persisted_handle]);
-    auto const& region = plan->schedule.regions[
-        *plan->schedule.bundle_to_region[persisted_handle]];
+    ASSERT_LT(persisted_handle, plan->schedule.topology.bundle_to_region.size());
+    ASSERT_TRUE(plan->schedule.topology.bundle_to_region[persisted_handle]);
+    auto const& region = plan->schedule.topology.regions[
+        *plan->schedule.topology.bundle_to_region[persisted_handle]];
     ASSERT_TRUE(region.cyclic);
     EXPECT_EQ(region.maximum_block_size, 4u);
 
@@ -2898,8 +2933,8 @@ TEST(GraphJitConnectionPlan, DerivesEventDetachExecutionRegion)
     ASSERT_TRUE(detached->detach.has_value());
     EXPECT_EQ(detached->detach->loop_extra_latency, 10u);
     ASSERT_TRUE(detached->detach_region.has_value());
-    ASSERT_LT(*detached->detach_region, plan->schedule.regions.size());
-    auto const& region = plan->schedule.regions[*detached->detach_region];
+    ASSERT_LT(*detached->detach_region, plan->schedule.topology.regions.size());
+    auto const& region = plan->schedule.topology.regions[*detached->detach_region];
     EXPECT_TRUE(region.cyclic);
     EXPECT_EQ(region.maximum_block_size, 8u);
     EXPECT_EQ(region.scc_feedback_latency, 8u);
@@ -2958,9 +2993,9 @@ TEST(GraphJitConnectionPlan, PreservesMixedDetachedAndOrdinaryEventSources)
     EXPECT_EQ(mixed->source_plans[1].source.bundle, ordinary_handle);
     EXPECT_FALSE(mixed->source_plans[1].detach.has_value());
     auto const region = *mixed->source_plans[0].detach_region;
-    ASSERT_LT(region, plan->schedule.regions.size());
-    EXPECT_TRUE(plan->schedule.regions[region].cyclic);
-    EXPECT_EQ(plan->schedule.regions[region].maximum_block_size, 2u);
+    ASSERT_LT(region, plan->schedule.topology.regions.size());
+    EXPECT_TRUE(plan->schedule.topology.regions[region].cyclic);
+    EXPECT_EQ(plan->schedule.topology.regions[region].maximum_block_size, 2u);
 }
 
 TEST(GraphJitConnectionPlan, PreservesDifferentEventDetachLatenciesPerSource)
@@ -3009,9 +3044,9 @@ TEST(GraphJitConnectionPlan, PreservesDifferentEventDetachLatenciesPerSource)
         detached->source_plans[0].detach_region,
         detached->source_plans[1].detach_region);
     auto const region = *detached->source_plans[0].detach_region;
-    ASSERT_LT(region, plan->schedule.regions.size());
-    EXPECT_TRUE(plan->schedule.regions[region].cyclic);
-    EXPECT_EQ(plan->schedule.regions[region].maximum_block_size, 2u);
+    ASSERT_LT(region, plan->schedule.topology.regions.size());
+    EXPECT_TRUE(plan->schedule.topology.regions[region].cyclic);
+    EXPECT_EQ(plan->schedule.topology.regions[region].maximum_block_size, 2u);
 }
 
 TEST(GraphJitConnectionPlan, SimpleRealtimeSampleEdgeChoosesDirect)
@@ -3200,14 +3235,15 @@ TEST(GraphJitConnectionPlan, ConversionUsesTransientMaterialization)
         RealtimeBufferStorageKind::transient_stack);
 
     EXPECT_EQ(group.storage_requirements.current_block_frames, 128u);
-    ASSERT_TRUE(plan->schedule.bundle_execution_position[source_handle]);
-    ASSERT_TRUE(plan->schedule.bundle_execution_position[sink_handle]);
+    ASSERT_TRUE(plan->schedule.callback_order.bundle_execution_position[source_handle]);
+    ASSERT_TRUE(plan->schedule.callback_order.bundle_execution_position[sink_handle]);
+    auto const& live = plan->schedule.callback_order.sample_producer_lifetimes.at(0);
     EXPECT_EQ(
-        group.live_interval.begin,
-        *plan->schedule.bundle_execution_position[source_handle]);
+        live.begin,
+        *plan->schedule.callback_order.bundle_execution_position[source_handle]);
     EXPECT_EQ(
-        group.live_interval.end,
-        *plan->schedule.bundle_execution_position[sink_handle]);
+        live.end,
+        *plan->schedule.callback_order.bundle_execution_position[sink_handle]);
 }
 
 TEST(GraphJitConnectionPlan, SharesEventConversionAcrossCompatibleHistoryWindows)
@@ -3337,10 +3373,10 @@ TEST(GraphJitConnectionPlan, BackgroundConnectionsDoNotUseRealtimeStoragePolicy)
     ASSERT_EQ(plan->sample_producer_groups.size(), 1u);
     EXPECT_FALSE(plan->sample_producer_groups[0].has_realtime_connections);
     EXPECT_TRUE(plan->sample_producer_groups[0].has_background_connections);
-    ASSERT_LT(source_handle, plan->schedule.bundle_execution_position.size());
-    ASSERT_LT(sink_handle, plan->schedule.bundle_execution_position.size());
-    EXPECT_FALSE(plan->schedule.bundle_execution_position[source_handle]);
-    EXPECT_TRUE(plan->schedule.bundle_execution_position[sink_handle]);
+    ASSERT_LT(source_handle, plan->schedule.callback_order.bundle_execution_position.size());
+    ASSERT_LT(sink_handle, plan->schedule.callback_order.bundle_execution_position.size());
+    EXPECT_FALSE(plan->schedule.callback_order.bundle_execution_position[source_handle]);
+    EXPECT_TRUE(plan->schedule.callback_order.bundle_execution_position[sink_handle]);
     ASSERT_EQ(plan->background.sample_source_subsets.size(), 1u);
     EXPECT_TRUE(plan->background.sample_source_subsets.front()
         .storage.persisted_data);
@@ -5360,8 +5396,8 @@ TEST(GraphJitConnectionPlan, KnobTakeoverPreservesADetachWhenItOpensACppFeedback
     EXPECT_EQ(retained.detach->loop_extra_latency, 3u);
     EXPECT_EQ(retained.target_port.node_bundle_handle, first.node_bundle_handle());
     EXPECT_FALSE(retained.detach_region);
-    EXPECT_LT(after->schedule.bundle_execution_position[second.node_bundle_handle()],
-        after->schedule.bundle_execution_position[first.node_bundle_handle()]);
+    EXPECT_LT(after->schedule.callback_order.bundle_execution_position[second.node_bundle_handle()],
+        after->schedule.callback_order.bundle_execution_position[first.node_bundle_handle()]);
 }
 
 TEST(GraphJitConnectionPlan, ReusingCoverageOverrideTopologyKeepsAuthoredValidationSeparate)
@@ -5403,9 +5439,17 @@ TEST(GraphJitConnectionPlan, ReusingCoverageOverrideTopologyKeepsAuthoredValidat
         configured, *realization, 64, {});
     ASSERT_TRUE(topology) << topology.error();
     auto initial = *topology;
-    auto initial_plan = std::move(initial).build_analysis_plan({}, {});
+    auto scheduled = std::move(initial).schedule_tick({}, {});
+    ASSERT_TRUE(scheduled) << scheduled.error();
+    EXPECT_EQ(scheduled->plan.background.connections, first->background.connections);
+    EXPECT_TRUE(scheduled->plan.background.storage.ports.empty());
+    EXPECT_TRUE(scheduled->plan.background.runtime.bindings.empty());
+    EXPECT_TRUE(scheduled->plan.background.tick_runtime.nodes.empty());
+    auto initial_plan = graph_jit::detail::plan_background_bindings(std::move(*scheduled));
     ASSERT_TRUE(initial_plan) << initial_plan.error();
-    auto reused = std::move(*topology).build_analysis_plan({}, {});
+    auto rescheduled = std::move(*topology).schedule_tick({}, {});
+    ASSERT_TRUE(rescheduled) << rescheduled.error();
+    auto reused = graph_jit::detail::plan_background_bindings(std::move(*rescheduled));
     ASSERT_TRUE(reused) << reused.error();
     EXPECT_EQ(initial_plan->background.connections, first->background.connections);
     EXPECT_EQ(reused->background.connections, first->background.connections);
@@ -5413,6 +5457,7 @@ TEST(GraphJitConnectionPlan, ReusingCoverageOverrideTopologyKeepsAuthoredValidat
         first->background.storage.sample_target_storage);
     EXPECT_EQ(reused->background.storage.event_target_storage,
         first->background.storage.event_target_storage);
+    EXPECT_EQ(reused->background.tick_runtime, first->background.tick_runtime);
 
     auto const effective_wires = configured.connections.configured_sample_connections();
     std::vector cpp_wires(effective_wires.begin(), effective_wires.end());

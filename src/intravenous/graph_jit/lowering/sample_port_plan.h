@@ -16,8 +16,6 @@ struct NodeImplementation;
 }
 
 namespace iv::graph_jit::detail {
-struct GraphAnalysis;
-
 struct PrimitiveSampleInputChannelBindingPlan {
     std::size_t storage = no_sample_representation;
     std::size_t representation_channel = 0;
@@ -155,20 +153,5 @@ std::expected<std::vector<std::byte>, std::string> initialized_sequential_input_
     std::size_t port,
     ContinuousValueStorageGeometry const& geometry,
     iv::details::SequentialInputInitialization initialization);
-
-// Resolve the Tick operands and their detach initial values once for this
-// connection analysis. Keep the connection indices used by its producer groups.
-std::expected<std::vector<SampleConnectionPlan>, std::string> prepare_sample_storage_connections(
-    GraphAnalysis const& analysis,
-    ConnectionAnalysisPlan const& connections);
-
-std::expected<SamplePortBindingPlan, std::string> plan_sample_ports(
-    ConfiguredGraph const& graph,
-    std::size_t block_size,
-    GraphAnalysis const& analysis,
-    SampleStorageConnections storage_connections,
-    ResolvedPortRealization const& realization,
-    RealtimeStorageCostModel const& cost_model,
-    std::span<std::optional<Sample> const> static_sample_values);
 
 } // namespace iv::graph_jit::detail

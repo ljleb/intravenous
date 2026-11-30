@@ -1,4 +1,4 @@
-#include <intravenous/graph_jit/activity_runtime.h>
+#include <intravenous/graph/builder/activity_runtime.h>
 
 #include <algorithm>
 #include <bit>

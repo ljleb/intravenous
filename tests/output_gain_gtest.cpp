@@ -3,6 +3,7 @@
 #include <intravenous/basic_nodes/output_gain.h>
 #include <intravenous/basic_nodes/constant.h>
 #include <intravenous/dsl.h>
+#include <intravenous/packages/package_pipeline_types.h>
 #include <intravenous/project/node_instance_interface.h>
 #include <gtest/gtest.h>
 

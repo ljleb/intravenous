@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace iv::graph_jit::detail {
@@ -61,6 +62,47 @@ struct PlannedGraphNode {
     bool contextually_replayable = false;
     bool authored_reverse_coverage = false;
     std::vector<iv::details::TickOutputCoverageRule> tick_output_coverage{};
+};
+
+// The position of a concrete node is shared by dependency, coverage, and
+// scheduling passes. Appending a node owns both entries together.
+class PlannedGraphNodes {
+public:
+    void append(PlannedGraphNode node)
+    {
+        auto const bundle = node.bundle;
+        if (bundle >= indices_.size()) indices_.resize(bundle + 1);
+        nodes_.push_back(std::move(node));
+        indices_[bundle] = nodes_.size() - 1;
+    }
+
+    std::optional<std::size_t> index(NodeBundleHandle bundle) const noexcept
+    {
+        return bundle < indices_.size() ? indices_[bundle] : std::nullopt;
+    }
+
+    PlannedGraphNode const* find_bundle(NodeBundleHandle bundle) const noexcept
+    {
+        auto const position = index(bundle);
+        return position ? &nodes_[*position] : nullptr;
+    }
+
+    PlannedGraphNode* find_bundle(NodeBundleHandle bundle) noexcept
+    {
+        auto const position = index(bundle);
+        return position ? &nodes_[*position] : nullptr;
+    }
+
+    auto begin() const noexcept { return nodes_.begin(); }
+    auto end() const noexcept { return nodes_.end(); }
+    bool empty() const noexcept { return nodes_.empty(); }
+    std::size_t size() const noexcept { return nodes_.size(); }
+    PlannedGraphNode const& operator[](std::size_t position) const noexcept { return nodes_[position]; }
+    PlannedGraphNode& operator[](std::size_t position) noexcept { return nodes_[position]; }
+
+private:
+    std::vector<PlannedGraphNode> nodes_;
+    std::vector<std::optional<std::size_t>> indices_;
 };
 
 struct DependencyEdgePlan {
@@ -328,14 +370,6 @@ struct EventConnectionPlan {
             });
 }
 
-struct ConnectionLiveIntervalPlan {
-    // Positions in SchedulePlan's flattened concrete-node order. Boundary
-    // ingress is represented by 0; boundary egress by execution_count.
-    std::size_t begin = 0;
-    std::size_t end = 0;
-    bool crosses_kernel_invocations = false;
-};
-
 struct SampleProducerGroupPlan {
     // Storage producer identity is the declared output port, not the
     // connection's possibly-composed semantic source channel set.
@@ -353,7 +387,6 @@ struct SampleProducerGroupPlan {
     bool has_background_connections = false;
     SampleConnectionStorageRequirements storage_requirements{};
     bool external_boundary = false;
-    ConnectionLiveIntervalPlan live_interval{};
 };
 
 struct EventProducerGroupPlan {
@@ -379,12 +412,13 @@ struct EventProducerGroupPlan {
     std::vector<EventOutputPortId> realtime_sources{};
     std::vector<EventOutputPortId> background_sources{};
     double max_events_per_index = 0.0;
-    std::vector<std::size_t> connection_indices{};
-    // Parallel to connection_indices: the realtime targets of that connection
-    // that read this group, the ones whose compensation for each source is
-    // source_compensations. A connection whose targets need different
-    // compensation joins one group per distinct compensation.
-    std::vector<std::vector<EventInputPortId>> connection_targets{};
+    struct Connection {
+        std::size_t connection_index = 0;
+        // Indices in EventConnectionPlan::target_plans. Targets that read
+        // each source at the same compensation participate in this group.
+        std::vector<std::size_t> target_indices{};
+    };
+    std::vector<Connection> connections{};
     bool has_realtime_connections = false;
     bool has_background_connections = false;
     // Cyclic or block-adapted producers append into one invocation-wide
@@ -392,7 +426,6 @@ struct EventProducerGroupPlan {
     bool requires_invocation_aggregate = false;
     EventConnectionStorageRequirements storage_requirements{};
     bool external_boundary = false;
-    ConnectionLiveIntervalPlan live_interval{};
 };
 
 // A public module input is a source at its inward-facing boundary. Structural
@@ -416,7 +449,7 @@ struct ManualSampleRoutePlan {
 struct ConnectionAnalysisPlan {
     std::vector<ManualSampleRoutePlan> manual_sample_routes{};
     NodeBundleHandle boundary_bundle = 0;
-    std::vector<PlannedGraphNode> nodes{};
+    PlannedGraphNodes nodes{};
     std::vector<DependencyEdgePlan> dependencies{};
     SchedulePlan schedule{};
     std::vector<SampleConnectionPlan> sample_connections{};
@@ -437,14 +470,10 @@ struct ConnectionAnalysisPlan {
 // Queries shared by connection analysis, realtime scheduling, and port grouping.
 bool reads_output_gain_source_indices(ConfiguredGraph const& graph, NodeBundlePortId input);
 
-PlannedSourceProduction source_production(
-    ConnectionAnalysisPlan const& plan, NodeBundleHandle bundle) noexcept;
-
 PlannedDestinationAccess destination_access(
     InputAccessConfig const& access) noexcept;
 
 std::vector<std::vector<std::size_t>> dependency_adjacency(
-    ConfiguredGraph const& graph,
     ConnectionAnalysisPlan const& plan,
     bool sequential_only);
 
@@ -463,10 +492,22 @@ sequential_connection_coverage(
     SampleConnectionPlan const& connection,
     std::optional<bool> realtime_component = {});
 
+class StructuralEventRoutes;
+
+// The scheduled routes and port subsets needed to plan background storage
+// and invocation bindings. The connection map stays compiler-local.
+struct ScheduledConnectionAnalysis {
+    ConnectionAnalysisPlan plan;
+    // In background connection order. Each entry indexes either the Sample
+    // or Event routes according to the connection's kind.
+    std::vector<std::size_t> normalized_connection_indices;
+    std::size_t kernel_block_size;
+};
+
 // Normalized connections and the background topology derived from them. The
 // graph and its port realization must outlive this object and remain unchanged.
-// Schedule changes start from this topology. Storage trials for a fixed
-// schedule share the ConnectionAnalysisPlan returned by build_analysis_plan().
+// Schedule changes start from this topology. Background storage and
+// invocation bindings are built from the scheduled connections.
 class ConnectionTopology {
 public:
     static std::expected<ConnectionTopology, std::string> build(
@@ -476,14 +517,15 @@ public:
         std::span<std::size_t const> callback_batch_classes,
         ConfiguredBundleInventory configured_bundles = {},
         std::span<std::optional<StableConcreteNodeId> const> identities = {},
-        std::vector<GraphJitConnectionReference>* feedback_connections = nullptr);
+        std::vector<GraphJitConnectionReference>* feedback_connections = nullptr,
+        StructuralEventRoutes* prepared_event_routes = nullptr);
 
     BackgroundEvaluationPlan const& background_topology() const noexcept
     {
         return plan_.background;
     }
 
-    std::expected<ConnectionAnalysisPlan, std::string> build_analysis_plan(
+    std::expected<ScheduledConnectionAnalysis, std::string> schedule_tick(
         std::span<std::size_t const> callback_batch_classes,
         std::span<NodeBundleHandle const> callback_elision_candidates) &&;
 
@@ -503,6 +545,13 @@ private:
     // or event_connections, according to the corresponding connection's PortKind.
     std::vector<std::size_t> normalized_connection_indices_{};
 };
+
+std::expected<ConnectionAnalysisPlan, std::string> plan_background_bindings(
+    ScheduledConnectionAnalysis&& scheduled);
+
+// Compute storage lifetimes only after the candidate passes batch preflight.
+void plan_producer_live_intervals(
+    ConnectionAnalysisPlan const& plan, TickCallbackOrder& order);
 
 // Choose the project-sample lead for each input from its authored producers.
 std::expected<std::vector<std::size_t>, std::string> resolve_tick_preparation_leads(
