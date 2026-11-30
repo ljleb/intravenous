@@ -1538,48 +1538,95 @@ bool GraphExecutor::stage_realtime_observations(std::uint64_t project_generation
     return true;
 }
 
-bool GraphExecutor::can_attach_realtime_observations(
-    CompiledGraph const& code, CompiledObservationPlan const& plan)
+namespace {
+
+using ObservationCaptureSlots =
+    std::array<std::size_t, maximum_live_observation_probes>;
+
+std::optional<std::size_t> observation_state_offset(
+    CompiledGraph const& code, ResolvedObservationProbe const& probe)
 {
-    return static_cast<bool>(prepare_realtime_observations(code, plan));
+    auto const& states = code.observable_tick_states;
+    auto const state = std::ranges::lower_bound(
+        states, probe.bundle, {}, &RealtimeObservationState::bundle);
+    auto const size = code.node_layout.steady_storage_size;
+    if (state == states.end() || state->bundle != probe.bundle
+        || !probe.operation || !probe.operation->capture_state
+        || state->offset > size || state->size > size - state->offset
+        || probe.state_field_offset > state->size
+        || probe.state_field_size > state->size - probe.state_field_offset)
+        return std::nullopt;
+    return state->offset + probe.state_field_offset;
 }
 
-std::unique_ptr<GraphExecutor::ExecutionGeneration::RealtimeObservations>
-GraphExecutor::prepare_realtime_observations(CompiledGraph const& code, CompiledObservationPlan const& plan)
+std::optional<std::size_t> observation_block_slot(
+    std::span<ResolvedObservationProbe const> captures,
+    ObservationCaptureSlots const& slots, ResolvedObservationProbe const& probe)
 {
-    if (plan.probes.size() > maximum_live_observation_probes) return {};
+    if (!probe.operation || !probe.operation->capture_block)
+        return std::nullopt;
+    for (std::size_t slot = 0; slot < captures.size(); ++slot) {
+        if (slots[slot] != maximum_live_observation_probes) continue;
+        auto const& candidate = captures[slot];
+        if (candidate.available && candidate.kind == probe.kind
+            && candidate.bundle == probe.bundle && candidate.port == probe.port
+            && candidate.channels == probe.channels
+            && candidate.output_sources == probe.output_sources) return slot;
+    }
+    return std::nullopt;
+}
+
+// The same first-match rule serves prediction and publication. Prediction
+// needs only the bounded stack table used to claim captures once.
+bool match_realtime_observations(CompiledGraph const& code,
+    CompiledObservationPlan const& plan, ObservationCaptureSlots& slots,
+    auto record_state)
+{
     auto const& captures = code.observations.probes;
-    if (captures.size() > maximum_live_observation_probes) return {};
-    auto prepared = std::make_unique<ExecutionGeneration::RealtimeObservations>();
-    prepared->plan = plan;
-    prepared->capture_slots.fill(maximum_live_observation_probes);
+    if (plan.probes.size() > slots.size() || captures.size() > slots.size())
+        return false;
+    slots.fill(maximum_live_observation_probes);
     for (std::size_t slot = 0; slot < plan.probes.size(); ++slot) {
         auto const& probe = plan.probes[slot];
         if (!probe.available) continue;
         if (probe.kind == ObservationSourceKind::state_field) {
-            auto const& states = code.observable_tick_states;
-            auto const state = std::ranges::lower_bound(states, probe.bundle, {}, &RealtimeObservationState::bundle);
-            auto const storage_size = code.node_layout.steady_storage_size;
-            if (state == states.end() || state->bundle != probe.bundle
-                || !probe.operation || !probe.operation->capture_state
-                || state->offset > storage_size || state->size > storage_size - state->offset
-                || probe.state_field_offset > state->size
-                || probe.state_field_size > state->size - probe.state_field_offset) return {};
-            prepared->state_captures.emplace_back(slot, state->offset + probe.state_field_offset);
+            auto const offset = observation_state_offset(code, probe);
+            if (!offset) return false;
+            record_state(slot, *offset);
             continue;
         }
-        if (!probe.operation || !probe.operation->capture_block) return {};
-        std::size_t code_slot = 0;
-        for (; code_slot < captures.size(); ++code_slot) {
-            auto const& candidate = captures[code_slot];
-            if (prepared->capture_slots[code_slot] == maximum_live_observation_probes
-                && candidate.available && candidate.kind == probe.kind
-                && candidate.bundle == probe.bundle && candidate.port == probe.port
-                && candidate.channels == probe.channels && candidate.output_sources == probe.output_sources) break;
-        }
-        if (code_slot == captures.size()) return {};
-        prepared->capture_slots[code_slot] = slot;
+        auto const matched = observation_block_slot(captures, slots, probe);
+        if (!matched) return false;
+        slots[*matched] = slot;
     }
+    return true;
+}
+
+} // namespace
+
+bool GraphExecutor::can_attach_realtime_observations(
+    CompiledGraph const& code, CompiledObservationPlan const& plan)
+{
+    ObservationCaptureSlots slots;
+    return match_realtime_observations(code, plan, slots, [](auto, auto) {});
+}
+
+std::unique_ptr<GraphExecutor::ExecutionGeneration::RealtimeObservations>
+GraphExecutor::prepare_realtime_observations(
+    CompiledGraph const& code, CompiledObservationPlan const& plan)
+{
+    ObservationCaptureSlots slots;
+    std::vector<std::pair<std::size_t, std::size_t>> states;
+    auto const record_state = [&](std::size_t slot, std::size_t offset) {
+        states.emplace_back(slot, offset);
+    };
+    if (!match_realtime_observations(code, plan, slots, record_state))
+        return {};
+    using RealtimeObservations = ExecutionGeneration::RealtimeObservations;
+    auto prepared = std::make_unique<RealtimeObservations>();
+    prepared->plan = plan;
+    prepared->capture_slots = slots;
+    prepared->state_captures = std::move(states);
     return prepared;
 }
 

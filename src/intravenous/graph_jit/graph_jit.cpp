@@ -394,10 +394,19 @@ public:
     {
         if (inputs_.empty() || !may_be_replaced(connection)) return false;
         auto const resolved = resolve_structural_sample_target(graph_, target);
-        if (!resolved) return false;
-        auto const claim = inputs_.find(concrete_port(*resolved));
-        if (claim == inputs_.end()) return false;
-        return connection.source_owned || claim->second.concrete_knob;
+        return resolved && replaces_resolved(connection, *resolved);
+    }
+
+    /// Test a wire whose destination has already been resolved through tiles.
+    /// @param connection Wire carrying source ownership and target alias.
+    /// @param target Destination channel after following tile membership.
+    bool replaces_resolved(ConfiguredSampleConnection const& connection,
+                           SampleInputChannelId target) const
+    {
+        if (inputs_.empty() || !may_be_replaced(connection)) return false;
+        auto const claim = inputs_.find(concrete_port(target));
+        return claim != inputs_.end()
+            && (connection.source_owned || claim->second.concrete_knob);
     }
 
 private:
@@ -990,8 +999,20 @@ inline iv::details::NodeCompilerOperations observation_sink_operations()
 
 namespace iv::graph_jit::detail {
 
-// Used only when replaying routing to explain a rejected SCC. Keeping the
-// configured indices here also recovers connections through structural ports.
+struct FeedbackRoute {
+    NodeBundleHandle source;
+    NodeBundleHandle target;
+    GraphJitConnectionReference wire;
+};
+
+using FeedbackRoutes = std::vector<FeedbackRoute>;
+
+struct FeedbackProvenance {
+    std::span<FeedbackRoute const> continuous;
+    std::span<FeedbackRoute const> events;
+};
+
+// Select the authored wires whose resolved edges lie in failed SCCs.
 struct FeedbackConnections {
     BackgroundEvaluationPlan const& graph;
     std::vector<bool> const& failed_components;
@@ -1188,7 +1209,7 @@ class EventRouteResolver {
 
     struct Selection {
         bool public_coverage;
-        FeedbackConnections* feedback;
+        FeedbackRoutes* feedback;
     };
 
     ConfiguredGraph const& graph_;
@@ -1208,9 +1229,9 @@ public:
     /// Expand selected Event routes to concrete producers in wire order.
     /// @param public_coverage Select public Coverage inputs over terminal
     /// inputs.
-    /// @param feedback Optional receiver of authored wire IDs in illegal SCCs.
+    /// @param feedback Optional destination for edge and wire references.
     Result<std::vector<RoutedEventConnection>> build(
-        bool public_coverage, FeedbackConnections* feedback = nullptr)
+        bool public_coverage, FeedbackRoutes* feedback = nullptr)
     {
         auto indexed = index_boundaries();
         if (!indexed) return Error(std::move(indexed.error()));
@@ -1329,24 +1350,25 @@ private:
         return {};
     }
 
-    /// Record all original Event edges participating in a failed component.
+    /// Record an Event edge and its origins for every terminal target.
     /// @param route Selected terminal targets and the outermost wire index.
     /// @param branch Concrete producer and intermediate authored edge indices.
-    /// @param feedback Optional report of the components that failed checking.
+    /// @param feedback Optional storage for authored feedback provenance.
     static void record_terminal_feedback(
         RoutedEventConnection const& route, Branch const& branch,
-        FeedbackConnections* feedback)
+        FeedbackRoutes* feedback)
     {
         if (!feedback) return;
         auto const source = branch.routed.source.port.bundle;
-        auto const involved = [&](EventInputPortId target) {
-            return feedback->contains_edge(source, target.bundle);
-        };
-        if (!std::ranges::any_of(route.targets, involved)) return;
         auto const index = route.authored_connection_index;
-        feedback->connections.insert({PortKind::event, index});
-        for (auto origin : branch.origins)
-            feedback->connections.insert({PortKind::event, origin});
+        for (auto const target : route.targets) {
+            auto const append = [&](std::size_t wire) {
+                feedback->push_back(
+                    {source, target.bundle, {PortKind::event, wire}});
+            };
+            append(index);
+            std::ranges::for_each(branch.origins, append);
+        }
     }
 
     /// Bring each normalized Event source to the common fan-in Event type.
@@ -1732,14 +1754,17 @@ class StructuralEventRoutes {
 public:
     /// Capture the graph before Event route lookup and normalization.
     /// @param graph Owns the original Event connections and module boundaries.
-    explicit StructuralEventRoutes(ConfiguredGraph const& graph)
-        : resolver_(graph)
+    /// @param record_feedback Preserve authored origins of terminal routes.
+    explicit StructuralEventRoutes(
+        ConfiguredGraph const& graph, bool record_feedback = false)
+        : resolver_(graph), record_feedback_(record_feedback)
     {}
 
     /// Resolve and cache Event routes ending at concrete destinations.
     auto const& terminal()
     {
-        if (!terminal_) terminal_.emplace(resolver_.build(false));
+        auto* feedback = record_feedback_ ? &provenance_ : nullptr;
+        if (!terminal_) terminal_.emplace(resolver_.build(false, feedback));
         return *terminal_;
     }
 
@@ -1748,6 +1773,12 @@ public:
     {
         terminal();
         return std::move(*terminal_);
+    }
+
+    /// Return retained authored origins of the terminal Event routes.
+    std::span<FeedbackRoute const> provenance() const
+    {
+        return provenance_;
     }
 
     /// Resolve public Event Coverage routes for the background plan.
@@ -1759,8 +1790,79 @@ public:
 private:
     using Routes = std::expected<std::vector<RoutedEventConnection>, std::string>;
     EventRouteResolver resolver_;
+    bool record_feedback_;
+    FeedbackRoutes provenance_;
     std::optional<Routes> terminal_;
 };
+
+struct StructuralSampleRouteIndex {
+    struct WireTarget {
+        SampleInputChannelId channel;
+        bool replaced;
+    };
+
+    struct IncomingSample {
+        ConfiguredSampleConnection const* connection;
+        std::size_t row;
+        std::size_t target;
+    };
+    struct InputControls {
+        std::vector<ConfiguredManualControl const*> gestures;
+        std::vector<ConfiguredManualControl const*> coverage;
+    };
+
+    PortMap<InputControls> input_controls{};
+    std::vector<std::optional<NodeBundleHandle>> boundary_owner{};
+    using BoundaryInput = std::pair<NodeBundleHandle, std::size_t>;
+    std::map<BoundaryInput, std::size_t> boundary_controls{};
+    using InputChannel = std::tuple<NodeBundleHandle, std::size_t, std::size_t>;
+    std::map<InputChannel, std::vector<IncomingSample>> incoming_by_channel{};
+    enum class InputWiring : std::uint8_t { none, replaced, connected };
+    std::vector<std::vector<InputWiring>> module_inputs{};
+    std::vector<WireTarget> wire_targets{};
+    std::vector<std::size_t> wire_offsets{};
+    bool has_replaced_targets = false;
+
+    /// Read the resolved target channels of one wire in authored row order.
+    /// @param wire Index in the finalized configured wire list.
+    std::span<WireTarget const> targets(std::size_t wire) const
+    {
+        auto const begin = wire_offsets[wire];
+        auto const count = wire_offsets[wire + 1] - begin;
+        return std::span{wire_targets}.subspan(begin, count);
+    }
+
+    /// Read the incoming wires of one resolved boundary channel.
+    /// @param input Channel on the other side of a structural output.
+    std::span<IncomingSample const> incoming(SampleInputChannelId input) const
+    {
+        auto const key = std::tuple{input.bundle, input.port, input.channel};
+        auto const found = incoming_by_channel.find(key);
+        if (found == incoming_by_channel.end()) return {};
+        return found->second;
+    }
+};
+
+// The first lookup happens after graph expansion. The index borrows the
+// finalized graph's Continuous wires, module boundaries and manual controls.
+class StructuralSampleRoutes {
+    ConfiguredGraph const& graph_;
+    std::optional<StructuralSampleRouteIndex> index_;
+
+public:
+    /// Remember the graph whose final Continuous routes will be indexed.
+    /// @param graph Working graph, frozen by the time index() is called.
+    explicit StructuralSampleRoutes(ConfiguredGraph const& graph)
+        : graph_(graph)
+    {}
+
+    std::expected<StructuralSampleRouteIndex const*, std::string> index();
+};
+
+std::expected<std::vector<std::size_t>, std::string>
+resolve_tick_preparation_leads(ConfiguredGraph const& graph,
+    std::span<NodeBundlePortId const> inputs, std::size_t block_size,
+    StructuralSampleRoutes& routes);
 
 void configure_module_input_event_bounds(
     ConfiguredGraph&, StructuralEventRoutes&);
@@ -3437,26 +3539,38 @@ struct WireConversionNode {
 
 namespace {
 
+/// Count the source groups that get a converter for this wire.
+/// @param wire Configured source channels in group order.
+/// @param width Number of channels in one source group.
+std::size_t wire_conversion_source_groups(
+    ConfiguredSampleConnection const& wire, std::size_t width)
+{
+    return wire.source_channels.size() / width;
+}
+
 class WireConversionExpansion {
     using Source = ConfiguredSampleConnectionSource;
 
 public:
     /// Expand conversions using the original wire list and the solved types.
     /// @param configured Receives generated converters and rewritten cables.
-    /// @param solved Supplies converter types and the original output paces.
+    /// @param conversions Selected wire indices and type pairs.
+    /// @param paces Original source paces in converter creation order.
     WireConversionExpansion(ConfiguredGraph& configured,
-        ResolvedGraphPorts const& solved)
-        : graph(configured), resolved(solved),
+        std::span<ResolvedContinuousWireConversion const> conversions,
+        std::span<PortPace const> paces)
+        : graph(configured), conversions(conversions), source_paces(paces),
           original(graph.connections.configured_sample_connections())
     {}
 
     /// Preserve cable indices and append source-side ingress for converters.
     std::vector<WireConversionStage> build()
     {
-        if (resolved.wire_conversions.empty()) return {};
+        if (conversions.empty()) return {};
         wires.assign(original.begin(), original.end());
-        for (auto const& conversion : resolved.wire_conversions)
-            expand_wire(conversion);
+        for (auto const& conversion : conversions) expand_wire(conversion);
+        IV_ASSERT(stages.size() == source_paces.size(),
+            "GraphJit converter source inventory changed during expansion");
         auto const events = graph.connections.configured_event_connections();
         graph.connections = GraphBuilderConnections::from_configured_connections(
             wires, events);
@@ -3465,7 +3579,8 @@ public:
 
 private:
     ConfiguredGraph& graph;
-    ResolvedGraphPorts const& resolved;
+    std::span<ResolvedContinuousWireConversion const> conversions;
+    std::span<PortPace const> source_paces;
     std::span<ConfiguredSampleConnection const> original;
     std::vector<ConfiguredSampleConnection> wires;
     std::vector<WireConversionStage> stages;
@@ -3501,7 +3616,7 @@ private:
     {
         auto const& original_wire = original[index];
         auto const width = channel_count(original_wire.source_type);
-        auto const groups = original_wire.source_channels.size() / width;
+        auto const groups = wire_conversion_source_groups(original_wire, width);
         std::vector<Source> converted;
         converted.reserve(groups);
         for (std::size_t group = 0; group < groups; ++group)
@@ -3524,7 +3639,8 @@ private:
     {
         auto const& wire = original[index];
         auto const first = wire.source_channels.begin() + group * width;
-        auto const bundle = append_converter_node(prototype, first->channel);
+        auto const pace = source_paces[stages.size()];
+        auto const bundle = append_converter_node(prototype, pace);
         auto const incoming = wires.size();
         wires.push_back({
             .source_type = wire.source_type,
@@ -3539,13 +3655,11 @@ private:
 
     /// Anchor the converter to the input producer's pre-expansion pace.
     /// @param prototype Converter node template for the source and target type.
-    /// @param source Original wire source supplies the resolved pace.
+    /// @param pace Original wire source's resolved absolute pace.
     NodeBundleHandle append_converter_node(
-        ConcreteNode const& prototype, SampleOutputChannelId source)
+        ConcreteNode const& prototype, PortPace pace)
     {
         auto node = prototype;
-        auto const& port = resolved.ports.output(source.bundle, source.port);
-        auto const pace = port.absolute_pace;
         using Direction = PortConstraintDirection;
         node.port_constraints.absolute_pace_anchors.push_back({
             .port = {Direction::output, PortKind::sample, 0},
@@ -3556,17 +3670,6 @@ private:
 };
 
 } // namespace
-
-/// Lower each resolved wire value conversion into a mono source stage.
-/// @param graph Receives rewrites without changing original cable indices.
-/// @param resolved Supplies converter types and fixed pre-expansion paces.
-/// @return The generated stages, keyed by their original cable and source
-/// group.
-auto expand_wire_conversions(ConfiguredGraph& graph,
-    ResolvedGraphPorts const& resolved) -> std::vector<WireConversionStage>
-{
-    return WireConversionExpansion(graph, resolved).build();
-}
 
 } // namespace iv::graph_jit::detail
 
@@ -3603,13 +3706,63 @@ struct ConfigRelocation {
     PackageRetainedGlobal const* retained_global = nullptr;
 };
 
+namespace {
+struct PredecessorStateIndex;
+}
+
 // Immutable semantic inventory of the exact active predecessor realization.
 // This is supplied only by the cold staging coordinator; ordinary desired-graph
 // compilation remains predecessor-independent.
 struct LoweringTransitionInput {
     RealtimePortStateRequirements const& predecessor_requirements;
     RealtimePortStateRealizations const& predecessor_realizations;
+    bool from_empty_graph = false;
+    std::shared_ptr<PredecessorStateIndex const>* state_index = nullptr;
 };
+
+namespace {
+
+struct LocatedState {
+    std::size_t requirement = 0;
+    std::size_t realization = 0;
+    PortKind kind = PortKind::sample;
+};
+
+using StateLocations = std::vector<std::optional<LocatedState>>;
+
+// The Continuous requirements, identities, and shared geometry are checked.
+struct ValidatedContinuousSuccessor {
+    StateLocations locations;
+};
+
+// Declaration retains only the cutover information that lowering will need.
+using PreparedContinuousCutover = std::variant<std::monostate,
+    RealtimePortStateTransitionPlan, ValidatedContinuousSuccessor>;
+
+struct FreshContinuousPlan {
+    RealtimePortStateTransitionPlan transfers;
+    std::vector<FreshSampleStorageValue> values;
+    ValidatedContinuousSuccessor successor;
+};
+
+std::expected<FreshContinuousPlan, std::string> prepare_fresh_continuous(
+    RealtimePortStateRequirements const& requirements,
+    RealtimePortStateRealizations const& realizations);
+
+std::expected<RealtimePortStateTransitionPlan, std::string>
+finish_fresh_cutover(
+    RealtimePortStateTransitionPlan prepared,
+    RealtimePortStateRequirements const& requirements,
+    RealtimePortStateRealizations const& realizations);
+
+std::expected<RealtimePortStateTransitionPlan, std::string>
+plan_live_cutover(
+    LoweringTransitionInput const& predecessor,
+    RealtimePortStateRequirements const& requirements,
+    RealtimePortStateRealizations const& views,
+    ValidatedContinuousSuccessor continuous);
+
+} // namespace
 
 struct ObservationLayoutReuseInput {
     CompiledGraph const& structural_predecessor;
@@ -3647,6 +3800,7 @@ struct LoweringInput {
     ObservationLayoutReuseInput const* observation_layout_reuse = nullptr;
     std::vector<GraphJitConnectionReference>* feedback_connections = nullptr;
     detail::StructuralEventRoutes* event_routes = nullptr;
+    detail::StructuralSampleRoutes* sample_routes = nullptr;
 };
 
 // Names of the generated project-module operations. The realtime root is not
@@ -3708,6 +3862,23 @@ struct PrimitiveStoragePlan {
     std::size_t state_size = 0;
 };
 
+template<class Operation>
+struct OperationByTarget {
+    Operation const* first = nullptr;
+    bool multiple = false;
+
+    /// Record the first producer and whether the target is ambiguous.
+    /// @param operation Another operation claiming this target storage.
+    void add(Operation const& operation)
+    {
+        if (first) multiple = true;
+        else first = &operation;
+    }
+};
+
+using EventMaterializers = std::unordered_map<
+    std::size_t, OperationByTarget<EventMaterializationPlan>>;
+
 struct DeclarationPlan {
     // Both layouts and the storage plan are indexed in primitive order.
     NodeLayout node_layout{};
@@ -3718,6 +3889,9 @@ struct DeclarationPlan {
     std::vector<std::optional<PrimitiveActivityPlan>> primitive_activity{};
     std::vector<ContinuousActivityFrontierPlan> activity_frontiers{};
     std::vector<LiveTickCoverageHistoryPlan> live_coverage_histories{};
+    // Compile-time lookup by working Event representation index.
+    std::vector<std::optional<std::size_t>> retained_event_sequences{};
+    EventMaterializers event_materializers{};
 };
 
 // The project module imports a package callback by declaring the symbol
@@ -3758,6 +3932,12 @@ struct PrimitiveCallbackPlan {
     std::string combine_sequential_input_values{};
 };
 
+struct ImportedConfigRelocation {
+    NodeBundleHandle bundle;
+    NodeConfigRelocation const& field;
+    std::string_view symbol;
+};
+
 struct PackageImportPlan {
     // Compiler-owned operations have no PackageRevision or package code.
     std::vector<CallbackImportPlan> compiler_callbacks{};
@@ -3767,6 +3947,7 @@ struct PackageImportPlan {
     // symbols. Several primitives share one symbol when they select the same
     // package-local implementation.
     std::vector<PrimitiveCallbackPlan> primitive_callbacks{};
+    std::vector<ImportedConfigRelocation> relocations{};
 };
 
 struct NodeConfigurationRelocationPlan {
@@ -3854,6 +4035,7 @@ struct LoweringPlan {
 struct SteadyLoweringPlan {
     LoweringPlan plan;
     NodeLayout node_layout;
+    PreparedContinuousCutover continuous_cutover;
 };
 
 std::expected<SteadyLoweringPlan, std::string> build_lowering_plan(
@@ -3862,6 +4044,87 @@ std::expected<SteadyLoweringPlan, std::string> build_lowering_plan(
 } // namespace iv::graph_jit::detail
 
 namespace iv::graph_jit {
+
+// The index is needed only while building the roots. The immutable allocations
+// outlive the index and retain their byte addresses when the vector grows.
+class RootImmutableBuffers {
+    using Buffers = std::vector<realtime::AlignedBytes>;
+    using Key = std::tuple<std::size_t, std::size_t, std::string_view>;
+
+    std::shared_ptr<Buffers> buffers_;
+    std::map<Key, std::byte const*> addresses_;
+
+public:
+    /// Bind a buffer filled with repetitions of a single value.
+    /// @param pattern Immutable value or a zero byte for an empty sequence.
+    /// @param size Total bytes occupied by this port's backing.
+    /// @param alignment Byte alignment required by this port.
+    realtime::RootAddress bind(std::span<std::byte const> pattern,
+        std::size_t size, std::size_t alignment)
+    {
+        return {
+            .base = realtime::RootAddressBase::immutable,
+            .immutable = size == 0 ? nullptr : pin(pattern, size, alignment),
+        };
+    }
+
+    /// Share ownership of the pooled buffers with a finished root.
+    std::shared_ptr<Buffers const> storage() const { return buffers_; }
+
+private:
+    /// Find or fill the immutable bytes for one extent and alignment.
+    /// @param pattern Value bytes whose full representation is repeated.
+    /// @param size Total number of bytes for this backing.
+    /// @param alignment Required allocation alignment.
+    std::byte const* pin(std::span<std::byte const> pattern,
+        std::size_t size, std::size_t alignment)
+    {
+        pattern = repeating_prefix(pattern);
+        alignment = std::max(alignment, alignof(std::max_align_t));
+        auto const* chars = reinterpret_cast<char const*>(pattern.data());
+        auto const value = std::string_view{chars, pattern.size()};
+        auto const found = addresses_.find(Key{size, alignment, value});
+        if (found != addresses_.end()) return found->second;
+        if (!buffers_) buffers_ = std::make_shared<Buffers>();
+        auto& bytes = buffers_->emplace_back(size, alignment);
+        fill(bytes.data(), size, pattern);
+        auto const* stored = reinterpret_cast<char const*>(bytes.data());
+        auto const stable = std::string_view{stored, pattern.size()};
+        addresses_.emplace(Key{size, alignment, stable}, bytes.data());
+        return bytes.data();
+    }
+
+    /// Canonicalize a value so equal repeated bytes use the same pool key.
+    /// @param pattern Nonempty value that fills an integral number of slots.
+    static std::span<std::byte const>
+    repeating_prefix(std::span<std::byte const> pattern)
+    {
+        for (std::size_t length = 1; length < pattern.size(); ++length) {
+            if (pattern.size() % length != 0) continue;
+            auto const prefix = pattern.first(pattern.size() - length);
+            auto const repeated = std::ranges::equal(prefix,
+                pattern.subspan(length));
+            if (repeated) return pattern.first(length);
+        }
+        return pattern;
+    }
+
+    /// Fill the allocation by copying successively larger disjoint prefixes.
+    /// @param base Destination with room for the complete filled extent.
+    /// @param size Writable extent in bytes.
+    /// @param pattern Nonempty value whose size divides the extent.
+    static void fill(std::byte* base, std::size_t size,
+        std::span<std::byte const> pattern)
+    {
+        auto written = pattern.size();
+        std::memcpy(base, pattern.data(), written);
+        while (written < size) {
+            auto const count = std::min(written, size - written);
+            std::memcpy(base + written, base, count);
+            written += count;
+        }
+    }
+};
 
 struct RealtimeRootInputs {
     struct StepObservation {
@@ -3875,7 +4138,13 @@ struct RealtimeRootInputs {
     std::unordered_map<std::string_view, void const*> retained_globals{};
     std::vector<NodeImplementation const*> implementations{};
     std::vector<std::vector<StepObservation>> observations_by_primitive{};
+    std::shared_ptr<std::vector<realtime::RootNodeConfiguration> const>
+        node_configurations{};
+    RootImmutableBuffers immutable_buffers{};
 };
+
+std::expected<void, std::string> prepare_root_configurations(
+    detail::LoweringPlan const& plan, RealtimeRootInputs& roots);
 
 // The root consumes one set of Tick bindings. Configuration and background
 // bindings are read from the shared plan for either realization.
@@ -3883,7 +4152,7 @@ std::expected<std::shared_ptr<RealtimeRootPlan const>, std::string>
 build_realtime_root_plan(
     detail::LoweringPlan const& shared,
     detail::RealtimeRootLowering&& selected,
-    RealtimeRootInputs const& root_inputs,
+    RealtimeRootInputs& root_inputs,
     RegionSpecializationProvider* specializations = nullptr);
 
 } // namespace iv::graph_jit
@@ -5611,11 +5880,9 @@ class RegionSpecializationCompiler final : public RegionSpecializationProvider {
     llvm::TargetMachine& target_;
     RegionSpecializationCache& cache_;
     GraphJitCompileTimings& timings_;
-    // One deterministic compiler failure per content key is enough during a
-    // GraphJit compilation. Equal regions keep the interpreter without
-    // repeating the same expensive failed LLVM work. A later graph
-    // compilation gets one fresh attempt.
-    std::unordered_map<std::string, std::string> failures_{};
+    // A returned code owner pins its entry even if the cache evicts it.
+    using CacheEntry = decltype(RegionSpecializationCache::entries)::value_type;
+    std::vector<CacheEntry*> resolved_entries_{};
 
     /// Index Tick entries and retained definitions from the package artifact.
     /// @param bitcode Owns the buffer and receives the decoded indices.
@@ -5679,6 +5946,7 @@ class RegionSpecializationCompiler final : public RegionSpecializationProvider {
     }
 
     using Request = graph_jit::RegionSpecializationRequest;
+    using Prepared = graph_jit::PreparedRegionSpecializationRequest;
     using Compiled = std::pair<graph_jit::RegionSpecializationFunction,
         std::shared_ptr<ProjectCodeLifetime>>;
     using GlobalSizes = std::unordered_map<std::string, std::size_t>;
@@ -6052,7 +6320,7 @@ class RegionSpecializationCompiler final : public RegionSpecializationProvider {
     /// @param name External entry symbol to look up after LLVM compilation.
     /// @param suffix Unique identifier for this specialization's LLVM module.
     /// @param callbacks Names of the emitted or imported Tick callbacks.
-    RegionModule emit_region(Request const& request, std::string const& name,
+    RegionModule emit_region(Prepared const& request, std::string const& name,
         std::string const& suffix, std::span<std::string const> callbacks)
     {
         auto& jit = *shared_->jit;
@@ -6231,13 +6499,13 @@ class RegionSpecializationCompiler final : public RegionSpecializationProvider {
 
     /// Compile a callback region and return its executable address and owner.
     /// @param request Planned region operations, callback bindings, and slices.
-    Compiled compile(Request const& request)
+    Compiled compile(Prepared const& request)
     {
         RegionCompileTime time;
         std::string const name = "__iv_region_specialization";
         auto const suffix = std::to_string(cache_.next_name++);
         auto const profile = "region-" + suffix;
-        auto callbacks = prepare_callbacks(request, suffix);
+        auto callbacks = prepare_callbacks(request.request, suffix);
         time.finish(time.prepare);
         auto output = emit_region(request, name, suffix, callbacks.tick_blocks);
         time.retargeted = link_region(output, callbacks, name, profile);
@@ -6281,24 +6549,30 @@ public:
         }
     }
 
-    /// Reuse a compatible specialization or compile it once for this request.
-    /// @param request Validated region shape and selected immutable inputs.
+    /// Resolve one group's code on its first use.
+    /// @param request Checked bindings and precomputed workspace requirement.
+    /// @param key Structure and the constants this group will embed.
     std::optional<graph_jit::RegionSpecializationCode> region_specialization(
-        graph_jit::RegionSpecializationRequest const& request) override
+        Prepared const& request, std::string key) override
     {
-        auto key = graph_jit::region_specialization_key(request);
-        if (key.empty()) {
-            region_kept_on_interpreter("the specialization request is incomplete");
-            return std::nullopt;
-        }
-        auto const failure = failures_.find(key);
-        if (failure != failures_.end()) {
-            record_failure(failure->second);
-            return std::nullopt;
-        }
         auto cached = reuse_region(key);
         if (cached) return cached;
         return compile_region(request, std::move(key));
+    }
+
+    /// Refresh cache recency and count a later use of a resolved group.
+    /// @param code The group's first resolution, empty on compiler failure.
+    void region_specialization_reused(
+        std::optional<graph_jit::RegionSpecializationCode> const& code) override
+    {
+        if (!code) {
+            ++timings_.region_specialization_failures;
+            return;
+        }
+        auto& [key, entry] = *resolved_entries_[code->cache_slot];
+        cache_.retain(key, entry, entry.lifetime.lock());
+        timings_.region_specialization_cache_bytes = cache_.retained_bytes;
+        ++timings_.region_specializations_reused;
     }
 
 private:
@@ -6313,6 +6587,17 @@ private:
         if (timings_.region_specialization_failure.empty()) {
             timings_.region_specialization_failure = reason;
         }
+    }
+
+    /// Make the cache entry available for later uses without another lookup.
+    /// @param entry Cache record for the group's resolved native code.
+    /// @param lifetime Strong code owner held until the root takes ownership.
+    RegionCode resolved_code(CacheEntry& entry,
+        std::shared_ptr<ProjectCodeLifetime> lifetime)
+    {
+        auto const slot = resolved_entries_.size();
+        resolved_entries_.push_back(&entry);
+        return {entry.second.function, std::move(lifetime), slot};
     }
 
     /// Reuse code only while its native resource tracker is still alive.
@@ -6330,7 +6615,7 @@ private:
         cache_.retain(key, entry, lifetime);
         timings_.region_specialization_cache_bytes = cache_.retained_bytes;
         ++timings_.region_specializations_reused;
-        return RegionCode{entry.function, std::move(lifetime)};
+        return resolved_code(*found, std::move(lifetime));
     }
 
     /// Count and retain compiled region code subject to the cache byte budget.
@@ -6359,14 +6644,13 @@ private:
         };
         cache_.retain(key, entry->second, lifetime);
         timings_.region_specialization_cache_bytes = cache_.retained_bytes;
-        return RegionCode{function, std::move(lifetime)};
+        return resolved_code(*entry, std::move(lifetime));
     }
 
     /// Compile one cache miss and decline it after a reported compiler error.
     /// @param request Region plan selected by the runtime root builder.
-    /// @param key Exact specialization identity used for successes and
-    /// failures.
-    std::optional<RegionCode> compile_region(Request const& request,
+    /// @param key Exact identity used to cache the generated function.
+    std::optional<RegionCode> compile_region(Prepared const& request,
         std::string key)
     {
         auto const begin = Clock::now();
@@ -6375,7 +6659,6 @@ private:
             return retain_region(key, function, std::move(lifetime), begin);
         } catch (GraphJitCompileError const& error) {
             record_failure(error.what());
-            failures_.try_emplace(std::move(key), error.what());
             return std::nullopt;
         }
     }
@@ -6397,6 +6680,11 @@ class GraphJit::Impl {
     std::shared_ptr<SharedProjectJit> shared_jit_{};
     // Accessed only under compile_mutex_.
     RegionSpecializationCache region_specializations_{};
+    std::weak_ptr<CompiledGraph const> indexed_predecessor_{};
+    using PredecessorIndex =
+        std::shared_ptr<graph_jit::PredecessorStateIndex const>;
+    PredecessorIndex steady_predecessor_index_{};
+    PredecessorIndex transition_predecessor_index_{};
     std::uint64_t next_candidate_serial_ = 1;
     std::mutex compile_mutex_{};
 
@@ -7016,22 +7304,40 @@ private:
 
     using WireConversion = graph_jit::detail::WireConversionStage;
     using StructuralEventRoutes = graph_jit::detail::StructuralEventRoutes;
+    using StructuralSampleRoutes = graph_jit::detail::StructuralSampleRoutes;
     using InputViews = std::vector<std::pair<NodeBundlePortId, NodeBundlePortId>>;
     using LoweringDiagnostic = std::unexpected<GraphJitDiagnostic>;
 
     struct ExpandedCompilation {
         StructuralEventRoutes event_routes;
+        StructuralSampleRoutes sample_routes;
         std::vector<ContinuousInputConfig> module_input_configs{};
         InputViews input_views{};
         graph_jit::ResolvedPortRealization ports{};
         std::vector<WireConversion> wire_conversions{};
     };
 
+    /// Reuse lookup entries only for the exact predecessor and active phase.
+    /// @param old Keeps the graph backing the borrowed identity keys alive.
+    /// @param phase Selects the physical realization supplying the state.
+    PredecessorIndex* predecessor_index(
+        std::shared_ptr<CompiledGraph const> const& old,
+        CompiledGraphRealtimePhase phase)
+    {
+        if (indexed_predecessor_.lock() != old) {
+            steady_predecessor_index_.reset();
+            transition_predecessor_index_.reset();
+            indexed_predecessor_ = old;
+        }
+        return phase == CompiledGraphRealtimePhase::transition
+            ? &transition_predecessor_index_ : &steady_predecessor_index_;
+    }
+
     /// Select the predecessor storage that the successor can inherit.
     /// @param transition The requested predecessor phase, if compiling a
     /// cutover.
     /// @return The old port-state layout, an empty predecessor, or no cutover.
-    static std::expected<std::optional<graph_jit::LoweringTransitionInput>,
+    std::expected<std::optional<graph_jit::LoweringTransitionInput>,
         GraphJitDiagnostic> capture_predecessor(
         TransitionCompilation const* transition)
     {
@@ -7041,13 +7347,14 @@ private:
         if (!old) {
             static graph_jit::RealtimePortStateRequirements const requirements{};
             static graph_jit::RealtimePortStateRealizations const realizations{};
-            return std::optional<Input>{Input{requirements, realizations}};
+            return Input{requirements, realizations, true};
         }
         auto const& requirements = old->realtime_port_state_requirements;
-        using Phase = CompiledGraphRealtimePhase;
-        if (transition->active_predecessor_phase != Phase::transition) {
-            return std::optional<Input>{
-                Input{requirements, old->realtime_port_state_realizations}};
+        auto const phase = transition->active_predecessor_phase;
+        auto* index = predecessor_index(old, phase);
+        if (phase != CompiledGraphRealtimePhase::transition) {
+            auto const& views = old->realtime_port_state_realizations;
+            return Input{requirements, views, false, index};
         }
         auto const has_expiry = old->cutover
             && !old->cutover->state_transition.sample_expiry_cursors.empty();
@@ -7056,8 +7363,8 @@ private:
                 GraphJitDiagnosticStage::input_capture,
                 "active predecessor has no transition realization"));
         }
-        return std::optional<Input>{
-            Input{requirements, old->cutover->transition_realizations}};
+        return Input{
+            requirements, old->cutover->transition_realizations, false, index};
     }
 
     /// Prepare the value for an enabled, disabled, or circular input knob.
@@ -7404,18 +7711,12 @@ private:
         ExpandedCompilation& expanded)
     {
         auto const block_size = specialization_.block_size;
-        auto ports = graph_jit::resolve_graph_ports(graph, block_size);
-        if (!ports) return lowering_error(ports.error());
-        expanded.wire_conversions = graph_jit::detail::expand_wire_conversions(
-            graph, *ports);
-        if (expanded.wire_conversions.empty()) {
-            expanded.ports = std::move(ports->ports);
-            return {};
-        }
-        bind_wire_conversions(graph, expanded.wire_conversions, packages);
-        ports = graph_jit::resolve_graph_ports(graph, block_size);
+        auto ports = graph_jit::detail::resolve_and_expand_wire_conversions(
+            graph, block_size, &expanded.sample_routes);
         if (!ports) return lowering_error(ports.error());
         expanded.ports = std::move(ports->ports);
+        expanded.wire_conversions = std::move(ports->wire_conversions);
+        bind_wire_conversions(graph, expanded.wire_conversions, packages);
         return {};
     }
 
@@ -7444,7 +7745,8 @@ private:
             prepare_input_control(graph, control);
         }
         graph_jit::detail::expand_module_inputs(graph);
-        ExpandedCompilation expanded{StructuralEventRoutes(graph)};
+        ExpandedCompilation expanded{
+            StructuralEventRoutes(graph, true), StructuralSampleRoutes(graph)};
         // Later expansion adds bundles and changes Continuous wiring only.
         // The Event routes retain their handles and conversion records.
         auto& events = expanded.event_routes;
@@ -7762,7 +8064,7 @@ private:
     /// @param request Authored graph's observations and configured inventory.
     /// @param captured Working graph and its current migration identities.
     /// @param packages Native operations and relocations matched to the nodes.
-    /// @param expanded Final Event routing data.
+    /// @param expanded Owns the Continuous and Event structural route caches.
     graph_jit::LoweringInput bind_lowering_input(
         GraphJitCompileRequest const& request,
         CapturedCompilation const& captured,
@@ -7780,6 +8082,7 @@ private:
             .configured_bundles = request.configured_bundles,
             .bundle_migration_identities = *captured.identities,
             .event_routes = &expanded.event_routes,
+            .sample_routes = &expanded.sample_routes,
         };
     }
 
@@ -9148,6 +9451,8 @@ class PortRealizationSolver {
 
     ConfiguredGraph const& graph_;
     std::size_t kernel_block_size_;
+    StructuralSampleRoutes local_routes_;
+    StructuralSampleRoutes& sample_routes_;
     ContinuousInputTakeovers takeovers_;
     std::vector<TypeVariable> type_variables_ {};
     ScalarEquivalenceSolver<std::size_t> sizes_ {};
@@ -9696,7 +10001,7 @@ class PortRealizationSolver {
     {
         if (kernel_block_size_ == 0 || inputs.empty()) return {};
         auto leads = resolve_tick_preparation_leads(
-            graph_, inputs, kernel_block_size_);
+            graph_, inputs, kernel_block_size_, sample_routes_);
         if (!leads) return ConstraintError(std::move(leads.error()));
         for (std::size_t index = 0; index < inputs.size(); ++index) {
             auto const& id = inputs[index];
@@ -10026,16 +10331,16 @@ class PortRealizationSolver {
     };
     using Wires = std::vector<ContinuousWire>;
 
-    /// Match one endpoint to its channel group and shared ordering variable.
-    /// @param group Representative Continuous endpoint of its side of the wire.
+    /// Match a channel's storage geometry and ordering on the final wire.
+    /// @param group Representative Continuous endpoint of its wire side.
     /// @param port Candidate channel's authored port variables.
     /// @param ordering First declared order variable across both port groups.
     ConstraintResult constrain_wire_channel(PortVariables const& group,
         PortVariables const& port, std::optional<std::size_t>& ordering)
     {
-        auto geometry = equate_continuous_ports(
-            group, port, "continuous connection channel group", false);
-        if (!geometry) return geometry;
+        auto size = sizes_.unite(
+            *group.size, *port.size, "continuous connection channel group");
+        if (!size) return size;
         if (!port.ordering) return {};
         constexpr auto purpose = "continuous connection ordering";
         if (ordering)
@@ -10081,11 +10386,10 @@ class PortRealizationSolver {
         return {};
     }
 
-    /// Find all active consumers of this wire, then resolve channel geometry.
-    /// A fully overridden wire imposes no constraints.
-    /// @param wires Accepted normalized groups in configured order.
-    /// @param connection The authored Continuous connection under analysis.
-    /// @param index Configured connection position for retained conversions.
+    /// Inventory the active endpoints of each authored or generated wire.
+    /// @param wires Receives wire indices and active terminal endpoints.
+    /// @param connection Configured channels of the current wire.
+    /// @param index Position of this wire in the configured graph.
     ConstraintResult add_continuous_wire(Wires& wires,
         ConfiguredSampleConnection const& connection, std::size_t index)
     {
@@ -10099,10 +10403,29 @@ class PortRealizationSolver {
                 "configured continuous connection contains no ports");
         auto const source = connection.source_channels.front().channel;
         auto const first = targets.front();
-        ContinuousWire wire{index, source, first, std::move(targets)};
-        auto resolved = constrain_wire_channels(connection, wire);
-        if (!resolved) return resolved;
-        wires.push_back(std::move(wire));
+        wires.push_back({index, source, first, std::move(targets)});
+        return {};
+    }
+
+    /// Unify value types inside each side of a Continuous wire.
+    /// @param wire Authored or generated wire with masked targets removed.
+    ConstraintResult constrain_wire_channel_types(ContinuousWire const& wire)
+    {
+        auto const& connections = graph_.connections;
+        auto const configured = connections.configured_sample_connections();
+        auto const output = *output_variables(wire.source).value_type;
+        auto const input = *input_variables(wire.target).value_type;
+        constexpr auto purpose = "continuous connection channel group";
+        for (auto const& source : configured[wire.index].source_channels) {
+            auto const type = *output_variables(source.channel).value_type;
+            auto result = unite_types(output, type, purpose);
+            if (!result) return result;
+        }
+        for (auto const target : wire.active_targets) {
+            auto const type = *input_variables(target).value_type;
+            auto result = unite_types(input, type, purpose);
+            if (!result) return result;
+        }
         return {};
     }
 
@@ -10166,12 +10489,22 @@ class PortRealizationSolver {
     {
         for (auto const& wire : wires) {
             if (!wire.direct) continue;
+            auto linked = constrain_direct_wire_type(wire);
+            if (linked) continue;
             auto const from = type_root(*output_variables(wire.source).value_type);
             auto const to = type_root(*input_variables(wire.target).value_type);
-            auto linked = unite_types(from, to, "direct continuous connection");
-            if (!linked) return conflicting_direct_wires(wires, from, to);
+            return conflicting_direct_wires(wires, from, to);
         }
         return {};
+    }
+
+    /// Enforce the type equality of one direct Continuous wire.
+    /// @param wire Source and target grouped port representatives.
+    ConstraintResult constrain_direct_wire_type(ContinuousWire const& wire)
+    {
+        auto const from = *output_variables(wire.source).value_type;
+        auto const to = *input_variables(wire.target).value_type;
+        return unite_types(from, to, "direct continuous connection");
     }
 
     /// Check that a Sequential input permits its selected extension conversion.
@@ -10219,15 +10552,6 @@ class PortRealizationSolver {
         return {};
     }
 
-    /// Apply same-size direct transport or a typed wire conversion.
-    /// @param wire Classified transport after all direct type equalities.
-    ConstraintResult finalize_wire(ContinuousWire const& wire)
-    {
-        if (!wire.direct) return constrain_wire_conversion(wire);
-        return sizes_.unite(*output_variables(wire.source).size,
-            *input_variables(wire.target).size, "continuous connection");
-    }
-
     /// Match Event ordering on all the consumers of one producer.
     /// @param source Declared Event producer output.
     /// @param targets All destinations of its configured wire.
@@ -10262,29 +10586,86 @@ class PortRealizationSolver {
         return {};
     }
 
-    /// Resolve channel groups, commit direct types, then resolve conversions.
-    /// Event wires impose ordering independently of Continuous types.
-    [[nodiscard]] ConstraintResult apply_connection_constraints()
+    /// Read all Continuous wire endpoints for the graph currently being solved.
+    std::expected<Wires, std::string> inventory_continuous_wires()
     {
         Wires wires;
-        auto const connections = graph_.connections.configured_sample_connections();
+        auto const& registry = graph_.connections;
+        auto const connections = registry.configured_sample_connections();
         wires.reserve(connections.size());
         for (std::size_t index = 0; index < connections.size(); ++index) {
             auto added = add_continuous_wire(wires, connections[index], index);
-            if (!added) return added;
+            if (!added) return ConstraintError(std::move(added.error()));
+        }
+        return wires;
+    }
+
+    /// Decide original wire types before adding the generated converters.
+    /// @param wires Authored Continuous wires with active destinations.
+    ConstraintResult solve_wire_types(Wires& wires)
+    {
+        for (auto const& wire : wires) {
+            auto types = constrain_wire_channel_types(wire);
+            if (!types) return types;
         }
         for (auto& wire : wires) classify_wire(wire);
         auto direct = constrain_direct_wire_types(wires);
         if (!direct) return direct;
         for (auto const& wire : wires) {
-            auto result = finalize_wire(wire);
-            if (!result) return result;
+            if (wire.direct) continue;
+            auto converted = constrain_wire_conversion(wire);
+            if (!converted) return converted;
+        }
+        return {};
+    }
+
+    /// Check the inserted converters against previously solved wire types.
+    /// @param wires Final Continuous wires, including both sides of converters.
+    /// @param first_converter First newly appended node bundle handle.
+    ConstraintResult bind_expanded_wire_types(Wires& wires,
+        NodeBundleHandle first_converter)
+    {
+        for (auto& wire : wires) {
+            wire.direct = true;
+            auto const source_is_new = wire.source.bundle >= first_converter;
+            auto const target_is_new = wire.target.bundle >= first_converter;
+            if (!source_is_new && !target_is_new) continue;
+            auto grouped = constrain_wire_channel_types(wire);
+            if (!grouped) return grouped;
+            auto direct = constrain_direct_wire_type(wire);
+            if (!direct) return direct;
+        }
+        return {};
+    }
+
+    /// Bind exact storage geometry and Event ordering on the final graph.
+    /// @param wires Continuous wires with their selected transport.
+    ConstraintResult apply_wire_storage(Wires const& wires)
+    {
+        auto const& registry = graph_.connections;
+        auto const connections = registry.configured_sample_connections();
+        for (auto const& wire : wires) {
+            auto applied = apply_continuous_wire_storage(connections, wire);
+            if (!applied) return applied;
         }
         for (auto const& wire : graph_.connections.configured_event_connections()) {
             auto result = constrain_event_wire(wire);
             if (!result) return result;
         }
         return {};
+    }
+
+    /// Unify the size of each wire side, including across a direct connection.
+    /// @param connections Configured sources indexed by wire ID.
+    /// @param wire Final transport selection for one active wire.
+    ConstraintResult apply_continuous_wire_storage(
+        std::span<ConfiguredSampleConnection const> connections,
+        ContinuousWire const& wire)
+    {
+        auto channels = constrain_wire_channels(connections[wire.index], wire);
+        if (!channels || !wire.direct) return channels;
+        return sizes_.unite(*output_variables(wire.source).size,
+            *input_variables(wire.target).size, "continuous connection");
     }
 
     /// Return the class's authored local pace, defaulting to the bundle grid.
@@ -10962,18 +11343,110 @@ class PortRealizationSolver {
         };
     }
 
-    /// Fill each port's equivalence classes before solving absolute paces.
-    ConstraintResult constrain_ports()
+    /// Derive the authored wire types from node and interface declarations.
+    std::expected<Wires, std::string> prepare_wire_types()
     {
         auto initialized = initialize();
-        if (!initialized) return initialized;
+        if (!initialized)
+            return ConstraintError(std::move(initialized.error()));
         auto authored = apply_authored_constraints();
-        if (!authored) return authored;
-        auto preparation = apply_preparation_leads();
-        if (!preparation) return preparation;
+        if (!authored) return ConstraintError(std::move(authored.error()));
         auto structural = apply_bundle_constraints();
-        if (!structural) return structural;
-        return apply_connection_constraints();
+        if (!structural) return ConstraintError(std::move(structural.error()));
+        auto wires = inventory_continuous_wires();
+        if (!wires) return wires;
+        auto types = solve_wire_types(*wires);
+        if (!types) return ConstraintError(std::move(types.error()));
+        return wires;
+    }
+
+    /// Finish preparation, storage shape and absolute paces on the final graph.
+    /// @param wires Continuous wires with their types already solved.
+    std::expected<ResolvedGraphPorts, std::string> finish(Wires const& wires)
+    {
+        auto preparation = apply_preparation_leads();
+        if (!preparation)
+            return ConstraintError(std::move(preparation.error()));
+        auto storage = apply_wire_storage(wires);
+        if (!storage) return ConstraintError(std::move(storage.error()));
+        auto rates = solve_rates();
+        if (!rates) return ConstraintError(std::move(rates.error()));
+        return realize_port_contracts(*rates);
+    }
+
+    /// Collect the original absolute paces that generated converters preserve.
+    std::expected<std::vector<PortPace>, std::string> converter_source_paces()
+    {
+        auto rates = solve_rates();
+        if (!rates) return ConstraintError(std::move(rates.error()));
+        auto const& connections = graph_.connections;
+        auto const configured = connections.configured_sample_connections();
+        std::vector<PortPace> result;
+        for (auto const& conversion : wire_conversions_) {
+            auto added = append_converter_paces(
+                result, configured[conversion.connection_index], *rates);
+            if (!added) return ConstraintError(std::move(added.error()));
+        }
+        return result;
+    }
+
+    /// Read one source pace per converter that will be inserted on a wire.
+    /// @param result Receives absolute paces in converter construction order.
+    /// @param wire Original source channels grouped in their declared layout.
+    /// @param rates Absolute paces solved before changing the graph.
+    ConstraintResult append_converter_paces(std::vector<PortPace>& result,
+        ConfiguredSampleConnection const& wire, ResolvedRates const& rates)
+    {
+        auto const width = channel_count(wire.source_type);
+        if (width == 0) return ConstraintError("empty wire conversion layout");
+        auto const groups = wire_conversion_source_groups(wire, width);
+        for (std::size_t group = 0; group < groups; ++group) {
+            auto const channel = wire.source_channels[group * width].channel;
+            auto const& variables = output_variables(channel);
+            auto pace = resolve_port_paces(channel.bundle, variables, rates);
+            if (!pace) return ConstraintError(std::move(pace.error()));
+            auto valid = require_supported_exponent(
+                pace->absolute, "wire conversion source");
+            if (!valid) return valid;
+            result.push_back(pace->absolute);
+        }
+        return {};
+    }
+
+    /// Keep the solved variables and refresh graph-owned declaration pointers.
+    /// @param first_converter Bundle index where newly added ports start.
+    void refresh_bundle_variables(NodeBundleHandle first_converter)
+    {
+        bundles_.resize(graph_.node_bundles.size());
+        NodeBundleHandle index = 0;
+        graph_.node_bundles.for_each_configured_bundle(
+            [&](ConfiguredNodeBundleView const& view) {
+                auto const handle = index++;
+                if (handle >= first_converter) {
+                    define_bundle(handle, view);
+                    return;
+                }
+                bundles_[handle].authored_constraints = view.port_constraints;
+            });
+    }
+
+    /// Bind added port declarations, preserving the original type variables.
+    /// @param first_converter First new concrete bundle after wire expansion.
+    std::expected<Wires, std::string> refresh_converted_wires(
+        NodeBundleHandle first_converter)
+    {
+        refresh_bundle_variables(first_converter);
+        auto const end = bundles_.size();
+        for (auto bundle = first_converter; bundle < end; ++bundle) {
+            auto const& declarations = *bundles_[bundle].authored_constraints;
+            auto applied = apply_bundle_declarations(bundle, declarations);
+            if (!applied) return ConstraintError(std::move(applied.error()));
+        }
+        auto wires = inventory_continuous_wires();
+        if (!wires) return wires;
+        auto types = bind_expanded_wire_types(*wires, first_converter);
+        if (!types) return ConstraintError(std::move(types.error()));
+        return wires;
     }
 
 public:
@@ -10983,25 +11456,74 @@ public:
     /// constraints.
     /// @param kernel_block_size Maximum Tick extent used to derive preparation
     /// lead.
+    /// @param routes Optional index owner shared with connection analysis.
     PortRealizationSolver(
-        ConfiguredGraph const& graph, std::size_t kernel_block_size)
+        ConfiguredGraph const& graph, std::size_t kernel_block_size,
+        StructuralSampleRoutes* routes = nullptr)
         : graph_(graph), kernel_block_size_(kernel_block_size),
+          local_routes_(graph),
+          sample_routes_(routes ? *routes : local_routes_),
           takeovers_(graph)
     {
     }
 
-    /// Solve the port contracts, absolute paces, and selected wire conversions.
-    /// Return no port realizations if any authored or implicit rule conflicts.
+    /// Solve port contracts and identify unapplied wire conversions.
     [[nodiscard]] std::expected<ResolvedGraphPorts, std::string> solve()
     {
-        auto constraints = constrain_ports();
-        if (!constraints) return ConstraintError(std::move(constraints.error()));
-        auto rates = solve_rates();
-        if (!rates) return ConstraintError(std::move(rates.error()));
-        return realize_port_contracts(*rates);
+        auto wires = prepare_wire_types();
+        if (!wires) return ConstraintError(std::move(wires.error()));
+        return finish(*wires);
+    }
+
+    /// Insert converters between type selection and final port realization.
+    /// @param graph The same private graph whose authored types were solved.
+    std::expected<ResolvedExpandedGraphPorts, std::string>
+    solve_with_conversions(ConfiguredGraph& graph)
+    {
+        auto wires = prepare_wire_types();
+        if (!wires) return ConstraintError(std::move(wires.error()));
+        auto stages = expand_conversions(graph, *wires);
+        if (!stages) return ConstraintError(std::move(stages.error()));
+        auto solved = finish(*wires);
+        if (!solved) return ConstraintError(std::move(solved.error()));
+        return ResolvedExpandedGraphPorts{
+            std::move(solved->ports), std::move(*stages)};
+    }
+
+private:
+    /// Expand only the selected wires and update the solver's wire inventory.
+    /// @param graph The private graph whose solver variables are active.
+    /// @param wires Receives endpoints after converter insertion.
+    std::expected<std::vector<WireConversionStage>, std::string>
+    expand_conversions(ConfiguredGraph& graph, Wires& wires)
+    {
+        using Stages = std::vector<WireConversionStage>;
+        if (wire_conversions_.empty()) return Stages{};
+        auto paces = converter_source_paces();
+        if (!paces) return ConstraintError(std::move(paces.error()));
+        auto const first = bundles_.size();
+        auto stages = WireConversionExpansion(graph, wire_conversions_, *paces)
+            .build();
+        auto final = refresh_converted_wires(first);
+        if (!final) return ConstraintError(std::move(final.error()));
+        wires = std::move(*final);
+        wire_conversions_.clear();
+        return stages;
     }
 
 };
+
+/// Select wire conversions and materialize the expanded graph's ports once.
+/// @param graph Private configured graph receiving the generated stages.
+/// @param kernel_block_size Maximum root block used to solve preparation lead.
+/// @param routes Optional cache that outlives port realization.
+std::expected<ResolvedExpandedGraphPorts, std::string>
+resolve_and_expand_wire_conversions(ConfiguredGraph& graph,
+    std::size_t kernel_block_size, StructuralSampleRoutes* routes)
+{
+    return PortRealizationSolver(graph, kernel_block_size, routes)
+        .solve_with_conversions(graph);
+}
 
 } // namespace detail
 
@@ -11057,6 +11579,24 @@ PortPace ResolvedPortRealization::execution_rate(NodeBundleHandle bundle) const
     if (bundle >= bundles_.size())
         throw std::out_of_range("resolved node execution rate is out of bounds");
     return bundles_[bundle].execution_rate;
+}
+
+/// Compare two callbacks' exact port realizations and execution pace.
+/// @param left Bundle of the first callback.
+/// @param right Bundle of the other callback.
+std::strong_ordering ResolvedPortRealization::compare_callback_contracts(
+    NodeBundleHandle left, NodeBundleHandle right) const
+{
+    auto const& a = bundles_.at(left);
+    auto const& b = bundles_.at(right);
+    auto const rates = a.execution_rate.exponent()
+        <=> b.execution_rate.exponent();
+    if (rates != 0) return rates;
+    auto const ports = [](Bundle const& bundle) {
+        return std::tie(bundle.inputs, bundle.outputs,
+                        bundle.event_inputs, bundle.event_outputs);
+    };
+    return ports(a) <=> ports(b);
 }
 
 /// Solve the graph's port contracts and identify wire value conversions.
@@ -11943,37 +12483,15 @@ bool overrides_connection(
     return view == ConnectionView::effective && control.override_connections;
 }
 
-struct StructuralSampleRouteIndex {
-    struct IncomingSample {
-        ConfiguredSampleConnection const* connection;
-        std::size_t target_channel;
-    };
-    struct InputControls {
-        std::vector<ConfiguredManualControl const*> gestures;
-        std::vector<ConfiguredManualControl const*> coverage;
-    };
-
-    ContinuousInputTakeovers takeovers;
-    PortMap<InputControls> input_controls{};
-    std::vector<std::optional<NodeBundleHandle>> boundary_owner{};
-    using BoundaryInput = std::pair<NodeBundleHandle, std::size_t>;
-    std::map<BoundaryInput, std::size_t> boundary_controls{};
-    using InputChannel = std::tuple<NodeBundleHandle, std::size_t, std::size_t>;
-    std::map<InputChannel, std::vector<IncomingSample>> incoming_by_channel{};
-    std::vector<std::vector<bool>> connected_module_inputs{};
-};
-
 class StructuralContinuousRouteInventory {
     using Result = std::expected<void, std::string>;
 
 public:
     /// Index module boundaries, manual controls, and incoming channels.
     /// @param configured Supplies the connection and bundle records.
-    /// @param replaced Includes cables suppressed by an active input gesture.
-    StructuralContinuousRouteInventory(
-        ConfiguredGraph const& configured, bool replaced)
-        : graph(configured), include_replaced(replaced),
-          index{.takeovers = ContinuousInputTakeovers{graph}}
+    explicit StructuralContinuousRouteInventory(
+        ConfiguredGraph const& configured)
+        : graph(configured), takeovers(graph)
     {}
 
     /// Return the route index or the first invalid boundary, control, or wire.
@@ -11990,7 +12508,7 @@ public:
 
 private:
     ConfiguredGraph const& graph;
-    bool include_replaced;
+    ContinuousInputTakeovers takeovers;
     StructuralSampleRouteIndex index;
 
     /// Record the owner of a module boundary once.
@@ -12070,18 +12588,33 @@ private:
         auto const& target = wire.target_channels[target_index];
         auto channel = resolve_structural_sample_target(graph, target);
         if (!channel) return std::unexpected(std::move(channel.error()));
-        if (!include_replaced && index.takeovers.replaces(wire, *channel))
-            return {};
-        auto const [bundle, port, index_in_port] =
-            std::tuple{channel->bundle, channel->port, channel->channel};
-        if (graph.node_bundles.bundle(bundle).is_concrete()) return {};
-
-        auto& ports = index.connected_module_inputs[bundle];
-        if (ports.size() <= port) ports.resize(port + 1);
-        ports[port] = true;
-        auto const key = std::tuple{bundle, port, index_in_port};
-        index.incoming_by_channel[key].push_back({&wire, target_index});
+        auto const replaced = takeovers.replaces_resolved(wire, *channel);
+        auto const target_slot = index.wire_targets.size();
+        index.wire_targets.push_back({*channel, replaced});
+        index.has_replaced_targets |= replaced;
+        index_module_target(wire, target_index, target_slot);
         return {};
+    }
+
+    /// Index a resolved structural input in both settled wiring views.
+    /// @param wire Configured wire referenced during boundary traversal.
+    /// @param row Position used for the wire's channel transform.
+    /// @param slot Resolved target and its settled takeover disposition.
+    void index_module_target(ConfiguredSampleConnection const& wire,
+        std::size_t row, std::size_t slot)
+    {
+        auto const& target = index.wire_targets[slot];
+        auto const [bundle, port, channel] = target.channel;
+        if (graph.node_bundles.bundle(bundle).is_concrete()) return;
+
+        auto& ports = index.module_inputs[bundle];
+        if (ports.size() <= port) ports.resize(port + 1);
+        using enum StructuralSampleRouteIndex::InputWiring;
+        auto& wiring = ports[port];
+        if (wiring != connected)
+            wiring = target.replaced ? replaced : connected;
+        auto const key = std::tuple{bundle, port, channel};
+        index.incoming_by_channel[key].push_back({&wire, row, slot});
     }
 
     /// Validate the source channel layout and index the wire's target channels.
@@ -12105,11 +12638,15 @@ private:
     /// Collect the wires for each module channel in configured order.
     Result index_incoming_connections()
     {
-        index.connected_module_inputs.resize(graph.node_bundles.size());
+        index.module_inputs.resize(graph.node_bundles.size());
         auto const wires = graph.connections.configured_sample_connections();
+        auto& offsets = index.wire_offsets;
+        offsets.reserve(wires.size() + 1);
+        offsets.push_back(0);
         for (auto const& wire : wires) {
             auto result = index_incoming_connection(wire);
             if (!result) return result;
+            offsets.push_back(index.wire_targets.size());
         }
         return {};
     }
@@ -12117,13 +12654,11 @@ private:
 
 /// Prepare lookups for traversing Continuous routes through module boundaries.
 /// @param graph Owns the connections and controls referenced by the index.
-/// @param include_replaced Includes wires replaced by active input gestures.
 /// @return Route index on success, or a diagnostic for a malformed graph.
 std::expected<StructuralSampleRouteIndex, std::string>
-index_structural_sample_routes(
-    ConfiguredGraph const& graph, bool include_replaced = false)
+index_structural_sample_routes(ConfiguredGraph const& graph)
 try {
-    return StructuralContinuousRouteInventory(graph, include_replaced).build();
+    return StructuralContinuousRouteInventory(graph).build();
 } catch (std::exception const& error) {
     return std::unexpected(
         "GraphJit structural sample "
@@ -12142,14 +12677,14 @@ public:
     /// @param controls Receives projections from boundary knobs.
     /// @param connection_view Which knob overrides participate in resolution.
     /// @param public_inputs Select module Coverage inputs as destinations.
-    /// @param cycle Edges in feedback components to match to authored routes.
+    /// @param cycle Optional destination for edge and wire references.
     /// @param selected Optional destination port filter.
     StructuralContinuousRouter(
         ConfiguredGraph const& configured,
         StructuralSampleRouteIndex const& index,
         std::vector<ManualSampleRoutePlan>& controls,
         ConnectionView connection_view, bool public_inputs,
-        FeedbackConnections* cycle, SelectedInputs const* selected)
+        FeedbackRoutes* cycle, SelectedInputs const* selected)
         : graph(configured), routing(index), manual_routes(controls),
           view(connection_view), public_coverage_inputs(public_inputs),
           feedback(cycle), selected_inputs(selected),
@@ -12163,7 +12698,7 @@ private:
     std::vector<ManualSampleRoutePlan>& manual_routes;
     ConnectionView view;
     bool public_coverage_inputs;
-    FeedbackConnections* feedback;
+    FeedbackRoutes* feedback;
     SelectedInputs const* selected_inputs;
     std::span<ConfiguredSampleConnection const> authored;
     NodeBundleHandle root_boundary;
@@ -12204,15 +12739,21 @@ private:
             || control.input_symbolic_node == wire.target_symbolic_node;
     }
 
-    /// Test whether a connection is currently shadowed at a channel.
+    /// Test whether this view excludes a target due to a settled takeover.
+    /// @param target Resolved wire destination with its takeover flag.
+    bool hidden_by_takeover(
+        StructuralSampleRouteIndex::WireTarget const& target) const
+    {
+        return view != ConnectionView::before_takeover && target.replaced;
+    }
+
+    /// Test whether an active gesture shadows a surviving connection.
     /// @param target Input channel after structural target resolution.
     /// @param wire Authored connection whose eligibility is tested.
-    bool replaces_source(
+    bool hidden_by_gesture(
         SampleInputChannelId target,
         ConfiguredSampleConnection const& wire) const
     {
-        if (view == ConnectionView::before_takeover) return false;
-        if (routing.takeovers.replaces(wire, target)) return true;
         if (view != ConnectionView::effective) return false;
         auto const controls = routing.input_controls.find(input_port(target));
         if (controls == routing.input_controls.end()) return false;
@@ -12362,11 +12903,21 @@ private:
         if (!index) return false;
         auto const& control = graph.manual_controls[*index];
         if (overrides_connection(control, view)) return true;
-        auto const& ports = routing.connected_module_inputs[input.bundle];
-        auto const connected = input.port < ports.size() && ports[input.port];
-        if (!connected) return true;
+        if (!module_input_connected(input)) return true;
         return control.participation
             == ManualControlParticipation::participate_with_connections;
+    }
+
+    /// Check if a module input has wiring before temporary gestures apply.
+    /// @param input Authored input whose knob can supply an unwired port.
+    bool module_input_connected(SampleInputChannelId input) const
+    {
+        auto const& ports = routing.module_inputs[input.bundle];
+        if (input.port >= ports.size()) return false;
+        using enum StructuralSampleRouteIndex::InputWiring;
+        auto const wiring = ports[input.port];
+        return wiring == connected
+            || (wiring == replaced && view == ConnectionView::before_takeover);
     }
 
     /// Keep a knob-only or empty Coverage boundary whose input has no wires.
@@ -12394,15 +12945,17 @@ private:
         ResolvedSampleChannel result{.crossed_structure = true};
         if (boundary_knob_contributes(output, *input))
             result.contributions = direct_producer(output).contributions;
-        auto const key = std::tuple{input->bundle, input->port, input->channel};
-        auto const found = routing.incoming_by_channel.find(key);
-        if (found == routing.incoming_by_channel.end())
-            return unconnected_boundary_channel(*input, subgraph, std::move(result));
-        for (auto const& [wire, channel] : found->second) {
-            if (replaces_source(*input, *wire)) continue;
-            auto status = trace_boundary_wire(result, *wire, channel);
+        auto connected = false;
+        for (auto const& [wire, row, slot] : routing.incoming(*input)) {
+            if (hidden_by_takeover(routing.wire_targets[slot])) continue;
+            connected = true;
+            if (hidden_by_gesture(*input, *wire)) continue;
+            auto status = trace_boundary_wire(result, *wire, row);
             if (!status) return std::unexpected(std::move(status.error()));
         }
+        if (!connected)
+            return unconnected_boundary_channel(
+                *input, subgraph, std::move(result));
         return result;
     }
 
@@ -12519,15 +13072,17 @@ private:
     /// Find all destinations of one authored row after takeover and tiling.
     /// @param wire Authored connection supplying the row.
     /// @param target Channel at the authored end of the connection.
-    std::expected<std::vector<SampleInputChannelId>, std::string> expand_target(
-        ConfiguredSampleConnection const& wire, SampleInputChannelId target)
+    /// @param resolved Resolved target and its settled takeover disposition.
+    std::vector<SampleInputChannelId> expand_target(
+        ConfiguredSampleConnection const& wire, SampleInputChannelId target,
+        StructuralSampleRouteIndex::WireTarget resolved)
     {
-        auto const resolved = resolve_structural_sample_target(graph, target);
-        if (!resolved) return std::unexpected(resolved.error());
-        if (replaces_source(*resolved, wire)) return {};
-        std::vector<SampleInputChannelId> expanded{*resolved};
-        mirror_input_coverage(expanded, *resolved, wire);
-        if (*resolved != target) mirror_input_coverage(expanded, target, wire);
+        if (hidden_by_takeover(resolved)) return {};
+        auto const input = resolved.channel;
+        if (hidden_by_gesture(input, wire)) return {};
+        std::vector<SampleInputChannelId> expanded{input};
+        mirror_input_coverage(expanded, input, wire);
+        if (input != target) mirror_input_coverage(expanded, target, wire);
         return expanded;
     }
 
@@ -12556,16 +13111,17 @@ private:
     }
 
     /// Resolve all target rows and determine whether the wire is in this view.
-    /// @param wire Connection whose authored destinations form the rows.
-    std::expected<RouteTargets, std::string> resolve_targets(
-        ConfiguredSampleConnection const& wire)
+    /// @param index Wire whose authored destinations form the rows.
+    RouteTargets resolve_targets(std::size_t index)
     {
+        auto const& wire = authored[index];
+        auto const resolved = routing.targets(index);
         RouteTargets targets;
-        targets.rows.reserve(wire.target_channels.size());
-        for (auto const target : wire.target_channels) {
-            auto expanded = expand_target(wire, target);
-            if (!expanded) return std::unexpected(std::move(expanded.error()));
-            add_target_row(targets, target, std::move(*expanded));
+        targets.rows.reserve(resolved.size());
+        for (std::size_t row = 0; row < resolved.size(); ++row) {
+            auto const target = wire.target_channels[row];
+            auto expanded = expand_target(wire, target, resolved[row]);
+            add_target_row(targets, target, std::move(expanded));
         }
         return targets;
     }
@@ -12617,8 +13173,7 @@ private:
     void append_direct_route(std::size_t index)
     {
         auto const& wire = authored[index];
-        if (feedback && direct_route_has_feedback(wire))
-            feedback->connections.insert({PortKind::sample, index});
+        if (feedback) record_direct_feedback(wire, index);
         RoutedSampleConnection route{
             .connection = wire,
             .authored_connection_index = index,
@@ -12626,14 +13181,20 @@ private:
         routes.push_back(std::move(route));
     }
 
-    /// Test whether an authored route contributes to a feedback component.
+    /// Record the bundle edges of a direct Continuous wire.
     /// @param wire Direct route with a common destination bundle.
-    bool direct_route_has_feedback(ConfiguredSampleConnection const& wire) const
+    /// @param index Wire index in the configured graph.
+    void record_direct_feedback(
+        ConfiguredSampleConnection const& wire, std::size_t index)
     {
         auto const target = wire.target_channels.front().bundle;
-        return std::ranges::any_of(wire.source_channels, [&](auto const& c) {
-            return feedback->contains_edge(c.channel.bundle, target);
-        });
+        std::optional<NodeBundleHandle> previous;
+        for (auto const& channel : wire.source_channels) {
+            auto const source = channel.channel.bundle;
+            if (source == previous) continue;
+            feedback->push_back({source, target, {PortKind::sample, index}});
+            previous = source;
+        }
     }
 
     /// Find distinct ordinary producers in their first contribution order.
@@ -13168,9 +13729,6 @@ private:
     {
         for (auto const& [producer, gain] : term.source_terms) {
             auto const destination = target.port.node_bundle_handle;
-            auto const cyclic = feedback->contains_edge(
-                producer.bundle, destination);
-            if (!cyclic) continue;
             auto const& base_sources = plan.base_sources;
             auto const position = std::ranges::find(base_sources, producer);
             auto const base = static_cast<std::size_t>(
@@ -13179,7 +13737,8 @@ private:
                 return feedback_gain_survives(plan, base, row,
                     edge_gain(authored[index], term, source, row) * gain);
             });
-            if (active) record_feedback_connections(index, term, producer);
+            if (!active) continue;
+            record_feedback_connections(index, term, producer, destination);
         }
     }
 
@@ -13200,14 +13759,19 @@ private:
     /// Mark both the target wire and any structural wires that supplied it.
     /// @param index Target wire index in the authored graph.
     /// @param term Producer contribution with its recorded structural paths.
-    /// @param producer Channel that lands on a feedback edge.
+    /// @param producer Channel whose contribution survives mixing.
+    /// @param target Bundle receiving that channel.
     void record_feedback_connections(std::size_t index,
-        ResolvedSampleContribution const& term, SampleOutputChannelId producer)
+        ResolvedSampleContribution const& term, SampleOutputChannelId producer,
+        NodeBundleHandle target)
     {
-        feedback->connections.insert({PortKind::sample, index});
+        auto const append = [&](std::size_t wire) {
+            feedback->push_back(
+                {producer.bundle, target, {PortKind::sample, wire}});
+        };
+        append(index);
         for (auto const& [origin, wire] : term.origins) {
-            if (origin != producer) continue;
-            feedback->connections.insert({PortKind::sample, wire});
+            if (origin == producer) append(wire);
         }
     }
 
@@ -13265,14 +13829,13 @@ private:
     std::expected<void, std::string> append_route(std::size_t index)
     {
         auto const& wire = authored[index];
-        auto const targets = resolve_targets(wire);
-        if (!targets) return std::unexpected(targets.error());
-        if (!targets->has_terminal) return {};
+        auto const targets = resolve_targets(index);
+        if (!targets.has_terminal) return {};
         auto sources = resolve_sources(wire);
         if (!sources) return std::unexpected(std::move(sources.error()));
         bool const direct = !sources->crossed_structure
-            && !targets->crossed_structure && uniform_detach(wire);
-        if (!direct) return append_structural_routes(index, *targets,
+            && !targets.crossed_structure && uniform_detach(wire);
+        if (!direct) return append_structural_routes(index, targets,
                                                      std::move(*sources));
         append_direct_route(index);
         return {};
@@ -13303,7 +13866,7 @@ build_structural_sample_routes(
     ConfiguredGraph const& graph, StructuralSampleRouteIndex const& routing,
     std::vector<ManualSampleRoutePlan>& manual_routes, ConnectionView view,
     bool public_coverage_inputs = false,
-    FeedbackConnections* feedback = nullptr,
+    FeedbackRoutes* feedback = nullptr,
     PortMap<std::size_t> const*
         selected_inputs = nullptr)
 {
@@ -15261,27 +15824,33 @@ build_semantic_background_plan(
         .build(include_detached);
 }
 
-/// Recover authored connection indices for the failed components.
-/// @param graph Original routes with module and symbolic forwarding.
-/// @param routing Structural Continuous route lookup reused for attribution.
-/// @param view Selects whether replaced routes participate.
+/// Add the authored wires that contributed to resolved edges in failed SCCs.
+/// @param feedback Failed components and destination for distinct wire IDs.
+/// @param routes Resolved edges and their configured wire origins.
+void collect_feedback_routes(
+    FeedbackConnections& feedback, std::span<FeedbackRoute const> routes)
+{
+    for (auto const& route : routes) {
+        if (!feedback.contains_edge(route.source, route.target)) continue;
+        feedback.connections.insert(route.wire);
+    }
+}
+
+/// Report the distinct authored connection indices for failed components.
+/// @param provenance Resolved Continuous and Event edges and their origins.
 /// @param components Semantic graph used to recognize offending edges.
 /// @param failed_components Flags of components to report.
 /// @param connections Receives the distinct authored edges.
 void collect_feedback_connections(
-    ConfiguredGraph const& graph, StructuralSampleRouteIndex const& routing,
-    ConnectionView view, BackgroundEvaluationPlan const& components,
+    FeedbackProvenance provenance, BackgroundEvaluationPlan const& components,
     std::vector<bool> const& failed_components,
     std::vector<GraphJitConnectionReference>& connections)
 {
     FeedbackConnections feedback{components, failed_components};
-    std::vector<ManualSampleRoutePlan> unused_manual_routes;
-    // Both passes repeat the routing that already succeeded for this graph.
-    // Only the origin indices are retained from the replay.
-    (void)build_structural_sample_routes(
-        graph, routing, unused_manual_routes, view, false, &feedback);
-    (void)EventRouteResolver(graph).build(false, &feedback);
-    connections.assign(feedback.connections.begin(), feedback.connections.end());
+    collect_feedback_routes(feedback, provenance.continuous);
+    collect_feedback_routes(feedback, provenance.events);
+    auto const& wires = feedback.connections;
+    connections.assign(wires.begin(), wires.end());
 }
 
 class BackgroundFeedbackValidation {
@@ -15383,15 +15952,12 @@ private:
 };
 
 /// Reject semantic SCCs that require a background delivery to complete.
-/// @param graph Owns authored routes for describing a failed component.
-/// @param routing Supplies boundary and control lookups for route attribution.
 /// @param plan Owns normalized deliveries and semantic components.
-/// @param view Determines which replaced connections count for diagnostics.
+/// @param provenance Resolved edges with their configured wire origins.
 /// @param feedback_connections Optional destination for offending cable
 /// indices.
 std::expected<void, std::string> validate_background_feedback(
-    ConfiguredGraph const& graph, StructuralSampleRouteIndex const& routing,
-    ConnectionAnalysisPlan const& plan, ConnectionView view,
+    ConnectionAnalysisPlan const& plan, FeedbackProvenance provenance,
     std::vector<GraphJitConnectionReference>* feedback_connections)
 {
     auto const collect = feedback_connections != nullptr;
@@ -15399,21 +15965,20 @@ std::expected<void, std::string> validate_background_feedback(
     validation.validate();
     if (validation.message.empty()) return {};
     if (feedback_connections)
-        collect_feedback_connections(graph, routing, view, plan.background,
+        collect_feedback_connections(provenance, plan.background,
             validation.failed_components, *feedback_connections);
     return std::unexpected(std::move(validation.message));
 }
 
 /// Attribute an implicit cycle to its original configured wires.
 /// @param graph Authored graph supplying the source connection identities.
-/// @param routing Module routes and takeover facts for diagnostics.
+/// @param provenance Resolved edges with their configured wire origins.
 /// @param plan Normalized graph with detached edges identified separately.
-/// @param view Which configured connections count toward the cycle.
 /// @param outgoing Dependency graph that omits detached edges.
 /// @param connections Receives wires in cyclic semantic components.
 void collect_implicit_cycle_connections(
-    ConfiguredGraph const& graph, StructuralSampleRouteIndex const& routing,
-    ConnectionAnalysisPlan const& plan, ConnectionView view,
+    ConfiguredGraph const& graph, ConnectionAnalysisPlan const& plan,
+    FeedbackProvenance provenance,
     std::span<std::vector<std::size_t> const> outgoing,
     std::vector<GraphJitConnectionReference>& connections)
 {
@@ -15424,19 +15989,18 @@ void collect_implicit_cycle_connections(
     for (auto const& component : components->semantic_sccs)
         cyclic.push_back(component.cyclic);
     collect_feedback_connections(
-        graph, routing, view, *components, cyclic, connections);
+        provenance, *components, cyclic, connections);
 }
 
 /// Require the authored graph to break all dependency cycles with detach.
 /// @param graph Supplies the configured connections for diagnostics.
-/// @param routing Module routes and takeover facts for diagnostics.
+/// @param provenance Resolved edges with their configured wire origins.
 /// @param plan Resolved graph, including whether semantic SCCs exist.
-/// @param view Selects the connections considered by the validation.
 /// @param explicit_outgoing Ordinary dependencies, excluding detached edges.
 /// @param feedback_connections Optional destination for cycle wire references.
 std::expected<void, std::string> validate_explicit_graph_is_acyclic(
-    ConfiguredGraph const& graph, StructuralSampleRouteIndex const& routing,
-    ConnectionAnalysisPlan const& plan, ConnectionView view,
+    ConfiguredGraph const& graph, ConnectionAnalysisPlan const& plan,
+    FeedbackProvenance provenance,
     std::span<std::vector<std::size_t> const> explicit_outgoing,
     std::vector<GraphJitConnectionReference>* feedback_connections)
 {
@@ -15446,7 +16010,7 @@ std::expected<void, std::string> validate_explicit_graph_is_acyclic(
     if (!cyclic || is_acyclic(explicit_outgoing)) return {};
     if (feedback_connections)
         collect_implicit_cycle_connections(
-            graph, routing, plan, view, explicit_outgoing, *feedback_connections);
+            graph, plan, provenance, explicit_outgoing, *feedback_connections);
     return std::unexpected(
         "GraphJit graph contains an implicit cycle; use "
         "detach() to break feedback explicitly");
@@ -18027,6 +18591,7 @@ class DetachedPaths {
     std::span<std::vector<std::size_t> const> outgoing_;
     std::vector<bool> sources_;
     std::vector<bool> visited_;
+    std::vector<std::size_t> marked_sources_;
     std::vector<std::size_t> pending_;
 
 public:
@@ -18071,10 +18636,17 @@ private:
     /// @param sources Bundle handles contributing to the delayed signal.
     void mark_sources(std::ranges::input_range auto&& sources)
     {
-        sources_.assign(outgoing_.size(), false);
+        if (sources_.empty()) {
+            sources_.resize(outgoing_.size());
+            visited_.resize(outgoing_.size());
+        }
+        for (auto const source : marked_sources_) sources_[source] = false;
+        marked_sources_.clear();
         for (auto const source : sources) {
             auto const node = plan_.nodes.index(source);
-            if (node) sources_[*node] = true;
+            if (!node || sources_[*node]) continue;
+            sources_[*node] = true;
+            marked_sources_.push_back(*node);
         }
     }
 
@@ -18096,7 +18668,7 @@ private:
     bool reaches_source(std::size_t target)
     {
         if (sources_[target]) return true;
-        visited_.assign(outgoing_.size(), false);
+        for (auto const node : pending_) visited_[node] = false;
         pending_.clear();
         pending_.push_back(target);
         visited_[target] = true;
@@ -18240,29 +18812,22 @@ std::expected<void, std::string> validate_detached_connections(
 /// @param graph Original configured wires before manual input replacement.
 /// @param plan Effective normalized graph and resolved detach timings.
 /// @param explicit_outgoing Ordinary dependencies in the effective graph.
-/// @param takeovers Identifies configured destinations replaced by active
-/// controls.
+/// @param routing Resolved wire targets and settled takeover flags.
 std::expected<void, std::string> validate_detaches_after_takeover(
     ConfiguredGraph const& graph, ConnectionAnalysisPlan const& plan,
-    EdgeLists explicit_outgoing, ContinuousInputTakeovers const& takeovers)
+    EdgeLists explicit_outgoing, StructuralSampleRouteIndex const& routing)
 {
     auto const effective = validate_detached_connections(plan, explicit_outgoing);
     if (effective) return effective;
-    auto const samples = graph.connections.configured_sample_connections();
-    if (std::ranges::none_of(samples, [&](auto const& connection) {
-            return std::ranges::any_of(connection.target_channels,
-                [&](auto target) { return takeovers.replaces(connection, target); });
-        })) return effective;
+    if (!routing.has_replaced_targets) return effective;
 
     // A takeover can open a feedback loop. Keep the detach's delay and
     // validate its original return path using topology alone. The removed
     // routes must not add constraints to the new port realization.
-    auto const index = index_structural_sample_routes(graph, true);
-    if (!index) return effective;
     std::vector<ManualSampleRoutePlan> unused;
     auto const view = ConnectionView::before_takeover;
     auto const original = build_structural_sample_routes(
-        graph, *index, unused, view);
+        graph, routing, unused, view);
     if (!original) return effective;
     return validate_detached_connections(plan, explicit_outgoing, *original);
 }
@@ -19343,18 +19908,21 @@ private:
 /// @param realization Supplies solved port geometry and timing.
 /// @param routing Index of origin and boundary forwarding records.
 /// @param view Selects which temporary input takeovers are visible.
+/// @param feedback Optional storage for the resolved edges' authored origins.
 std::expected<void, std::string> inventory_routed_samples(
     ConfiguredGraph const& graph,
     ResolvedPortRealization const& realization,
     StructuralSampleRouteIndex const& routing,
     ConnectionAnalysisPlan& plan,
-    ConnectionView view)
+    ConnectionView view,
+    FeedbackRoutes* feedback)
 {
     using Routes = std::vector<RoutedSampleConnection>;
     auto routes = [&]() -> std::expected<Routes, std::string> {
         try {
             auto& manual = plan.manual_sample_routes;
-            return build_structural_sample_routes(graph, routing, manual, view);
+            return build_structural_sample_routes(
+                graph, routing, manual, view, false, feedback);
         } catch (std::exception const& error) {
             return std::unexpected(
                 "GraphJit structural sample "
@@ -19450,6 +20018,7 @@ class ConnectionRouteAnalysis {
     StructuralEventRoutes events_;
     std::size_t block_size_;
     std::vector<GraphJitConnectionReference>* feedback_;
+    FeedbackRoutes continuous_provenance_;
     std::optional<BackgroundInputContracts> background_inputs_;
     bool has_manual_override_;
 
@@ -19467,7 +20036,8 @@ public:
         std::size_t block_size,
         std::vector<GraphJitConnectionReference>* feedback)
         : graph_(graph), ports_(ports), routes_(routes),
-          events_(events ? std::move(*events) : StructuralEventRoutes(graph)),
+          events_(events ? std::move(*events)
+                         : StructuralEventRoutes(graph, feedback != nullptr)),
           block_size_(block_size), feedback_(feedback),
           has_manual_override_(
               std::ranges::any_of(
@@ -19490,12 +20060,12 @@ public:
         Semantics const effective{plan, ConnectionView::effective, outgoing};
         auto semantics = analyze_semantics(effective);
         if (!semantics) return semantics;
+        auto wiring = validate_wiring(effective, !has_manual_override_);
+        if (!wiring) return wiring;
         auto background = prepare_background(plan, normalized, batch_classes);
         if (!background) return background;
         PublicCoverageInputs(graph_, ports_, plan).build(routes_, events_);
-        auto acyclic = validate_explicit_cycles(effective);
-        if (!acyclic || has_manual_override_) return acyclic;
-        return validate_detaches(effective);
+        return {};
     }
 
 private:
@@ -19542,7 +20112,16 @@ private:
     Result inventory_continuous(
         ConnectionAnalysisPlan& plan, ConnectionView view)
     {
-        return inventory_routed_samples(graph_, ports_, routes_, plan, view);
+        continuous_provenance_.clear();
+        auto* retained = feedback_ ? &continuous_provenance_ : nullptr;
+        return inventory_routed_samples(
+            graph_, ports_, routes_, plan, view, retained);
+    }
+
+    /// Return the origins for the current Continuous and Event routes.
+    FeedbackProvenance provenance() const
+    {
+        return {continuous_provenance_, events_.provenance()};
     }
 
     /// Validate the original graph independently of active knob replacements.
@@ -19553,9 +20132,7 @@ private:
         Semantics const authored{plan, ConnectionView::authored, outgoing};
         auto semantics = analyze_semantics(authored);
         if (!semantics) return semantics;
-        auto acyclic = validate_explicit_cycles(authored);
-        if (!acyclic) return acyclic;
-        return validate_detaches(authored);
+        return validate_wiring(authored, true);
     }
 
     /// Determine coverage and replayability before validating source contracts.
@@ -19568,7 +20145,7 @@ private:
         if (!background) return Error(std::move(background.error()));
         plan.background = std::move(*background);
         auto feedback = validate_background_feedback(
-            graph_, routes_, plan, semantics.view, feedback_);
+            plan, provenance(), feedback_);
         if (!feedback) return feedback;
         auto coverage = plan_live_sequential_coverage(
             graph_, ports_, plan, semantics.view);
@@ -19620,51 +20197,58 @@ private:
         return schedule_background_topology(plan.background, batch_classes);
     }
 
-    /// Report cycles formed by the explicit non-detached connections.
+    /// Report implicit cycles and detaches that cannot close a feedback path.
     /// @param semantics Routes and adjacency of the authored or effective view.
-    Result validate_explicit_cycles(Semantics const& semantics)
+    /// @param check_detaches True when this view owns detach validation.
+    Result validate_wiring(Semantics const& semantics, bool check_detaches)
     {
-        return validate_explicit_graph_is_acyclic(
-            graph_, routes_, semantics.plan, semantics.view,
-            semantics.outgoing, feedback_);
-    }
-
-    /// Require every detach to correspond to the applicable feedback path.
-    /// @param semantics Selected wiring view with validated explicit order.
-    Result validate_detaches(Semantics const& semantics)
-    {
-        return validate_detaches_after_takeover(
-            graph_, semantics.plan, semantics.outgoing, routes_.takeovers);
+        auto const edges = semantics.outgoing;
+        auto acyclic = validate_explicit_graph_is_acyclic(
+            graph_, semantics.plan, provenance(), edges, feedback_);
+        if (!acyclic || !check_detaches) return acyclic;
+        return validate_detaches_after_takeover(graph_, semantics.plan, edges,
+            routes_);
     }
 };
 
 } // namespace
 
+/// Build the final route index on demand and share it with later readers.
+std::expected<StructuralSampleRouteIndex const*, std::string>
+StructuralSampleRoutes::index()
+{
+    if (index_) return &*index_;
+    auto indexed = index_structural_sample_routes(graph_);
+    if (!indexed) return std::unexpected(std::move(indexed.error()));
+    return &index_.emplace(std::move(*indexed));
+}
+
 /// Build connection topology for the configured graph and its realized ports.
 /// @param graph The configured bundles, authored wires and active controls.
-/// @param port_realization Solved type, size, pace and timing for each port.
+/// @param ports Solved type, size, pace and timing for each port.
 /// @param kernel_block_size Maximum execution quantum for background inputs.
 /// @param callback_batch_classes Compatible classes of runtime callbacks.
 /// @param configured_bundles Original inventory for stable identities.
 /// @param identities Reused identities, or empty to assign fresh ones.
 /// @param feedback_connections Receives connections implicated in a cycle.
 /// @param prepared_event_routes Optional reusable structural Event inventory.
+/// @param prepared_sample_routes Optional reusable Continuous route index.
 std::expected<ConnectionTopology, std::string> ConnectionTopology::build(
     ConfiguredGraph const& graph,
-    ResolvedPortRealization const& port_realization,
+    ResolvedPortRealization const& ports,
     std::size_t kernel_block_size,
     std::span<std::size_t const> callback_batch_classes,
     ConfiguredBundleInventory configured_bundles,
     std::span<std::optional<StableConcreteNodeId> const> identities,
     std::vector<GraphJitConnectionReference>* feedback_connections,
-    StructuralEventRoutes* prepared_event_routes)
+    StructuralEventRoutes* prepared_event_routes,
+    StructuralSampleRoutes* prepared_sample_routes)
 {
-    if (kernel_block_size == 0)
-        return std::unexpected(
-            "connection analysis requires a non-zero kernel block size");
+    if (kernel_block_size == 0) return std::unexpected(
+        "connection analysis requires a non-zero kernel block size");
     auto layouts = validate_recorded_output_layouts(graph);
     if (!layouts) return std::unexpected(std::move(layouts.error()));
-    ConnectionTopology topology(graph, port_realization, kernel_block_size);
+    ConnectionTopology topology(graph, ports, kernel_block_size);
     BundleMigrationIdentities initial_identities;
     if (identities.empty()) {
         initial_identities = assign_bundle_migration_identities(
@@ -19672,16 +20256,17 @@ std::expected<ConnectionTopology, std::string> ConnectionTopology::build(
         identities = initial_identities;
     }
     auto nodes = inventory_nodes(
-        graph, port_realization, topology.plan_, configured_bundles, identities);
+        graph, ports, topology.plan_, configured_bundles, identities);
     if (!nodes) return std::unexpected(std::move(nodes.error()));
-    auto routes = index_structural_sample_routes(graph);
+    StructuralSampleRoutes local(graph);
+    auto routes = (prepared_sample_routes ? *prepared_sample_routes : local)
+                      .index();
     if (!routes) return std::unexpected(std::move(routes.error()));
     ConnectionRouteAnalysis analysis(
-        graph, port_realization, *routes, prepared_event_routes,
+        graph, ports, **routes, prepared_event_routes,
         kernel_block_size, feedback_connections);
-    auto ready = analysis.build(
-        topology.plan_, topology.normalized_connection_indices_,
-        callback_batch_classes);
+    auto ready = analysis.build(topology.plan_,
+        topology.normalized_connection_indices_, callback_batch_classes);
     if (!ready) return std::unexpected(std::move(ready.error()));
     return topology;
 }
@@ -19769,19 +20354,20 @@ void set_tick_preparation_leads(ConfiguredGraph const& graph,
 /// @param graph Configured sources and structural boundaries.
 /// @param inputs Windowed Region or Coverage inputs asking for preparation.
 /// @param kernel_block_size Project quantum assigned to computed delivery.
+/// @param sample_routes Shares the final graph's structural index.
 std::expected<std::vector<std::size_t>, std::string>
 resolve_tick_preparation_leads(
     ConfiguredGraph const& graph, std::span<NodeBundlePortId const> inputs,
-    std::size_t kernel_block_size)
+    std::size_t kernel_block_size, StructuralSampleRoutes& sample_routes)
 try {
     std::vector<std::size_t> leads(inputs.size());
     if (inputs.empty()) return leads;
-    auto routing = index_structural_sample_routes(graph);
+    auto routing = sample_routes.index();
     if (!routing) return std::unexpected(std::move(routing.error()));
     auto const requested = requested_tick_inputs(inputs);
     std::vector<ManualSampleRoutePlan> manual;
     auto routes = build_structural_sample_routes(
-        graph, *routing, manual, ConnectionView::authored,
+        graph, **routing, manual, ConnectionView::authored,
         false, nullptr, &requested);
     if (!routes) return std::unexpected(std::move(routes.error()));
     set_tick_preparation_leads(
@@ -19818,18 +20404,6 @@ build_connection_analysis_plan(
     auto plan = plan_background_bindings(std::move(*scheduled));
     if (plan) plan_producer_live_intervals(*plan, plan->schedule.callback_order);
     return plan;
-}
-
-/// Identify a sequential input history for the selected configured input port.
-/// @param requirement Storage requirement that may supply a stable identity.
-/// @param port Configured input whose timeline needs continuity across
-/// rebuilds.
-bool is_input_timeline_history(
-    RealtimePortStateRequirement const& requirement, NodeBundlePortId port)
-{
-    return requirement.configured_port == port
-        && requirement.direction == PortDirection::input
-        && requirement.role == RealtimePortStateRole::sequential_input_history;
 }
 
 /// Validate the stable port described by one sequential input history.
@@ -19879,40 +20453,75 @@ std::string describe_input_timeline_port(
     return std::move(out).str();
 }
 
-/// Derive the common stable identity of all channels of an input timeline.
-/// @param requirements Owns the histories that may back the input timeline.
-/// @param port Configured input that is being assigned a migration identity.
-/// @param prefix Discriminator for this kind of timeline.
-/// @return The identity, an empty string for anonymous history, or a diagnostic
-/// if the port has contradictory descriptions.
-std::expected<std::string, std::string> input_timeline_migration_identity(
-    RealtimePortStateRequirements const& requirements,
-    NodeBundlePortId port, std::string_view prefix)
+/// Check one channel against the stable port for the whole history.
+/// @param requirement Sequential history channel for this input.
+void InputTimelineIdentities::History::include(
+    RealtimePortStateRequirement const& requirement)
 {
-    StableRealtimePortStateId const* selected = nullptr;
-    bool found_anonymous = false;
-    constexpr auto wrong_port =
-        "GraphJit input timeline has inconsistent stable port identity";
-    constexpr auto conflicting_ports =
-        "GraphJit input timeline combines different stable ports";
-    for (auto const& requirement : requirements.states) {
-        if (!is_input_timeline_history(requirement, port)) continue;
-        auto const& identity = requirement.stable_identity;
-        found_anonymous |= !identity;
-        if (!identity) continue;
-        auto const valid = has_valid_input_timeline_identity(requirement, port);
-        if (!valid) return std::unexpected(wrong_port);
-        auto const same = selected == nullptr
-            || same_input_timeline_port(*selected, *identity);
-        if (!same) return std::unexpected(conflicting_ports);
-        selected = &*identity;
+    if (!error.empty()) return;
+    auto const& identity = requirement.stable_identity;
+    if (!identity) {
+        anonymous = true;
+        return;
     }
-    if (found_anonymous && selected)
+    auto const port = requirement.configured_port;
+    if (!has_valid_input_timeline_identity(requirement, port)) {
+        error = "GraphJit input timeline has inconsistent stable port identity";
+        return;
+    }
+    if (stable && !same_input_timeline_port(*stable, *identity)) {
+        error = "GraphJit input timeline combines different stable ports";
+        return;
+    }
+    stable = &*identity;
+}
+
+/// Return the common migration name, or an error for this input.
+/// @param kind Selects the Continuous or Event migration namespace.
+std::expected<std::string_view, std::string>
+InputTimelineIdentities::History::identity(PortKind kind)
+{
+    if (!error.empty()) return std::unexpected(std::string(error));
+    if (!stable) return std::string_view{};
+    if (anonymous)
         return std::unexpected(
             "GraphJit input timeline mixes stable and "
             "anonymous state identities");
-    if (!selected) return std::string{};
-    return describe_input_timeline_port(prefix, *selected);
+    auto const prefix = kind == PortKind::sample
+        ? "graphjit.sample.input_timeline"
+        : "graphjit.event.input_timeline";
+    if (!name) name = describe_input_timeline_port(prefix, *stable);
+    return std::string_view(*name);
+}
+
+/// Index only history channels that can supply an input migration name.
+void InputTimelineIdentities::index_histories()
+{
+    auto& histories = histories_.emplace();
+    for (auto const& requirement : requirements_.states) {
+        if (requirement.direction != PortDirection::input) continue;
+        using Role = RealtimePortStateRole;
+        if (requirement.role != Role::sequential_input_history) continue;
+        histories[requirement.configured_port].include(requirement);
+    }
+}
+
+/// Borrow the port requirements for the lifetime of realtime planning.
+/// @param requirements Supplies the stable identities of history channels.
+InputTimelineIdentities::InputTimelineIdentities(
+    RealtimePortStateRequirements const& requirements)
+    : requirements_(requirements)
+{}
+
+/// Return the stable name shared by this port's history channels.
+/// @param port Configured input requesting a persistent timeline.
+std::expected<std::string_view, std::string>
+InputTimelineIdentities::get(NodeBundlePortId port)
+{
+    if (!histories_) index_histories();
+    auto const found = histories_->find(port);
+    if (found == histories_->end()) return std::string_view{};
+    return found->second.identity(port.port_kind);
 }
 
 /// Describe the stable node owning a compiler-managed raw region.
@@ -27672,7 +28281,7 @@ public:
     /// @param frames Maximum block length projected into the producer's pace.
     /// @param feedback_home Whether a detached branch shares producer storage.
     ContinuousProducerCosts(
-        std::span<Connection const> routes, Group const& group,
+        SampleStorageRoutes routes, Group const& group,
         std::size_t frames, bool feedback_home)
         : routes(routes), group(group), block(frames),
           feedback_home(feedback_home),
@@ -27691,7 +28300,7 @@ public:
     }
 
 private:
-    std::span<Connection const> routes;
+    SampleStorageRoutes routes;
     Group const& group;
     std::size_t block;
     bool feedback_home;
@@ -27898,7 +28507,7 @@ private:
 /// @param uses_feedback_buffer_as_producer_output Whether feedback can reuse
 ///        this representation instead of allocating a separate copy.
 RealtimeStorageOperationCounts sample_producer_operation_counts(
-    std::span<SampleConnectionPlan const> sample_connections,
+    SampleStorageRoutes sample_connections,
     SampleProducerGroupPlan const& group, std::size_t kernel_block_size,
     bool uses_feedback_buffer_as_producer_output)
 {
@@ -27939,7 +28548,7 @@ public:
     /// @param routes Normalized targets and the sources selected by each
     /// detach.
     ContinuousDetachIdentities(ConnectionAnalysisPlan const& connections,
-        std::span<SampleConnectionPlan const> routes)
+        SampleStorageRoutes routes)
     {
         Candidates candidates;
         for (std::size_t route = 0; route < routes.size(); ++route) {
@@ -28601,7 +29210,7 @@ namespace {
 
 using ConstantValues = std::vector<std::vector<std::byte> const*>;
 
-/// Validate the source and Tick schedule facts needed to select storage.
+/// Validate the block size and Tick lifetimes needed to select storage.
 /// @param storage_connections Normalized routes, producer groups and lifetimes.
 /// @param kernel_block_size Project block size used to bound working windows.
 std::expected<void, std::string> validate_sample_storage_inputs(
@@ -28621,12 +29230,25 @@ std::expected<void, std::string> validate_sample_storage_inputs(
         return std::unexpected(
             "GraphJit sample producer groups have no matching Tick lifetimes");
     }
-    auto const sample_connections = storage_connections.sample_connections;
-    if (sample_connections.size() != connections.sample_connections.size()) {
+    return {};
+}
+
+/// Check that the original and replacement routes use the same index space.
+/// @param input Holds normalized route indices and any explicit overrides.
+std::expected<void, std::string> validate_sample_storage_routes(
+    SampleStorageConnections const& input)
+{
+    auto const routes = input.sample_connections;
+    auto const overrides = routes.replacements;
+    auto const count = routes.size();
+    auto const matches_inventory =
+        count == input.analysis.sample_connections.size();
+    auto const matches_overrides =
+        overrides.empty() || overrides.size() == count;
+    if (!matches_inventory || !matches_overrides)
         return std::unexpected(
             "GraphJit sample storage routes do not match "
             "the connection inventory");
-    }
     return {};
 }
 
@@ -28651,6 +29273,42 @@ std::expected<ConstantValues, std::string> index_constant_producers(
     return values;
 }
 
+// Port routes and their operation counts do not depend on Tick order or cost
+// weights. Count only the backing options a trial actually asks about.
+class ContinuousStorageFacts {
+    using Counts = RealtimeStorageOperationCounts;
+    SampleStorageRoutes routes_;
+    std::span<SampleProducerGroupPlan const> groups_;
+    mutable std::vector<std::array<std::optional<Counts>, 2>> costs_;
+
+public:
+    ContinuousDetachIdentities detaches;
+
+    /// Prepare stable facts from the final storage overlay.
+    /// @param analysis Owns the canonical producer groups and node identities.
+    /// @param routes Selected normalized routes, with any storage replacements.
+    ContinuousStorageFacts(ConnectionAnalysisPlan const& analysis,
+        SampleStorageRoutes routes)
+        : routes_(routes), groups_(analysis.sample_producer_groups),
+          detaches(analysis, routes)
+    {}
+
+    /// Memoize each producer's estimated operations for a backing option.
+    /// @param group Index into the producer groups.
+    /// @param frames Maximum block extent at the producer's fixed pace.
+    /// @param feedback_home Whether a detached branch shares this backing.
+    Counts operations(std::size_t group, std::size_t frames,
+        bool feedback_home) const
+    {
+        if (costs_.empty()) costs_.resize(groups_.size());
+        auto& result = costs_[group][feedback_home];
+        if (!result)
+            result = sample_producer_operation_counts(
+                routes_, groups_[group], frames, feedback_home);
+        return *result;
+    }
+};
+
 class ContinuousStoragePlanner {
 public:
     /// Hold the input facts shared by all storage selections for this schedule.
@@ -28659,15 +29317,17 @@ public:
     /// @param storage_choices Representation choices selected by the cost
     /// model.
     /// @param operations Receives step-local operations of this storage trial.
+    /// @param facts Detach identities and operation counts reused in trials.
     ContinuousStoragePlanner(
         SampleStorageConnections input, std::size_t block_size,
         RealtimeStorageChoices const& storage_choices,
-        BatchOperationSteps operations)
+        BatchOperationSteps operations,
+        ContinuousStorageFacts const& facts)
         : connections(input.analysis), order(input.order),
           sample_connections(input.sample_connections),
           choices(storage_choices), operation_steps(operations),
           kernel_block_size(block_size),
-          detach_identities(connections, sample_connections)
+          storage_facts(facts)
     {
         plan.producer_groups.resize(connections.sample_producer_groups.size());
         plan.connection_representations.resize(sample_connections.size());
@@ -28712,11 +29372,11 @@ public:
 private:
     ConnectionAnalysisPlan const& connections;
     TickCallbackOrder const& order;
-    std::span<SampleConnectionPlan const> sample_connections;
+    SampleStorageRoutes sample_connections;
     RealtimeStorageChoices const& choices;
     BatchOperationSteps operation_steps;
     std::size_t kernel_block_size;
-    ContinuousDetachIdentities const detach_identities;
+    ContinuousStorageFacts const& storage_facts;
     SampleStoragePlan plan;
 
     /// Store the operation and mark its callback for batch admission.
@@ -29082,6 +29742,7 @@ private:
     }
 
     /// Select a shared home if compatible detached branches can reuse it.
+    /// @param group_index Index into the stable producer facts.
     /// @param group Producer with no independent retained state.
     /// @param live Lifetime of its working value in the current Tick order.
     /// @param fallback Candidate producer interval for unscheduled consumers.
@@ -29090,7 +29751,8 @@ private:
     /// copy.
     std::expected<std::optional<FeedbackProducerHome>, std::string>
     plan_feedback_producer_home(
-        SampleProducerGroupPlan const& group, ConnectionLiveIntervalPlan live,
+        std::size_t group_index, SampleProducerGroupPlan const& group,
+        ConnectionLiveIntervalPlan live,
         ConnectionLiveIntervalPlan const& fallback, std::size_t frames)
     {
         FeedbackProducerHome home{.restore_position = live.begin};
@@ -29104,8 +29766,8 @@ private:
         }
         if (!has_home) return std::optional<FeedbackProducerHome>{};
         auto const layout = *group.canonical_source_layout;
-        auto const operations = sample_producer_operation_counts(
-            sample_connections, group, frames, true);
+        auto const operations = storage_facts.operations(
+            group_index, frames, true);
         home.storage = choices.choose(SampleConnectionStorageRequirements{
             .current_block_frames = frames,
             .retained_frames = home.retained,
@@ -29153,18 +29815,19 @@ private:
             *current, *capacity, retained, *feedback, lifetime, working};
         if (is_constant || retained != 0) return selected;
         auto home = plan_feedback_producer_home(
-            group, working, lifetime, *current);
+            group_index, group, working, lifetime, *current);
         if (!home) return std::unexpected(std::move(home.error()));
         selected.feedback_home = std::move(*home);
         return selected;
     }
 
     /// Adopt the shared detached home or choose ordinary producer retention.
+    /// @param group_index Index into the stable producer facts.
     /// @param group Layout and retention declared by connection analysis.
     /// @param selected Working lifetime and possible shared detached backing.
     /// @param is_constant Whether the producer value needs no allocation.
     RealtimeBufferStorageKind choose_producer_backing(
-        SampleProducerGroupPlan const& group,
+        std::size_t group_index, SampleProducerGroupPlan const& group,
         CanonicalProducerStorage& selected, bool is_constant)
     {
         auto const& home = selected.feedback_home;
@@ -29176,8 +29839,8 @@ private:
             auto requirements = group.storage_requirements;
             requirements.current_block_frames = selected.frames;
             requirements.value_size_bytes = group.geometry.value_size_bytes;
-            requirements.operations = sample_producer_operation_counts(
-                sample_connections, group, selected.frames, false);
+            requirements.operations = storage_facts.operations(
+                group_index, selected.frames, false);
             selected.storage = choices.choose(requirements);
         }
         if (is_constant) return RealtimeBufferStorageKind::transient_stack;
@@ -29326,20 +29989,19 @@ private:
         bool const constant = constant_value != nullptr;
         auto selected = select_producer_home(group_index, group, constant);
         if (!selected) return std::unexpected(std::move(selected.error()));
-        auto kind = choose_producer_backing(group, *selected, constant);
+        auto kind = choose_producer_backing(
+            group_index, group, *selected, constant);
         valid = validate_producer_backing(*selected, kind, constant);
         if (!valid) return std::unexpected(std::move(valid.error()));
         auto representation = allocate_producer_representation(
             group_index, group, *selected, kind, constant_value);
         if (!representation)
             return std::unexpected(std::move(representation.error()));
-        auto const target = *representation;
-        valid = allocate_producer_retention(target, group, *selected, kind);
+        valid = allocate_producer_retention(
+            *representation, group, *selected, kind);
         if (!valid) return std::unexpected(std::move(valid.error()));
-        plan.producer_groups[group_index] = SampleProducerStoragePlan{
-            .canonical_representation = *representation,
-            .storage_plan = std::move(selected->storage),
-        };
+        auto& backing = plan.producer_groups[group_index];
+        backing = {*representation, std::move(selected->storage)};
         return CanonicalSampleProducer{
             .representation = *representation,
             .current_value_count = selected->frames,
@@ -29746,7 +30408,7 @@ private:
                                   : SamplePersistentStorageKind::ring;
         auto const& route = feedback.connection;
         auto const capacity = feedback.working_capacity;
-        auto id = feedback_identity(detach_identities.of(feedback.index),
+        auto id = feedback_identity(storage_facts.detaches.of(feedback.index),
             feedback.group, route, kind, capacity);
         auto persistent = append_persistent_allocation(
             *view, feedback.group, kind, feedback.layout, feedback.retained_frames,
@@ -30283,7 +30945,8 @@ private:
         auto const working = timeline.storage.kind;
         auto const carry = working == StorageKind::stack_with_persistent_carry;
         auto const kind = carry ? PersistentKind::compact_carry : PersistentKind::ring;
-        auto identity = term.identity(detach_identities, kind, timeline.capacity);
+        auto const& detaches = storage_facts.detaches;
+        auto identity = term.identity(detaches, kind, timeline.capacity);
         auto allocation = append_synthetic_persistent_allocation(
             *id, kind, routed_mono, timeline.retained, timeline.capacity,
             std::move(identity), term.route.connection.geometry,
@@ -30327,7 +30990,8 @@ private:
         auto const view = projection_representation(
             term.route, layout, *capacity, StorageKind::full_node_storage, true);
         auto const id = append_representation(view);
-        auto identity = term.identity(detach_identities, PersistentKind::ring,
+        auto const& detaches = storage_facts.detaches;
+        auto identity = term.identity(detaches, PersistentKind::ring,
                                       timeline.capacity);
         if (!identity.empty())
             identity += ":alignment:capacity=" + std::to_string(*capacity);
@@ -30988,7 +31652,7 @@ private:
     {
         auto const& connection = route.connection;
         auto identity = composition_feedback_identity(
-            detach_identities.of(route.index), connection, kind, capacity);
+            storage_facts.detaches.of(route.index), connection, kind, capacity);
         auto persistent = append_synthetic_persistent_allocation(
             target.representation, kind, connection.target_layout,
             target.retained_frames, capacity, std::move(identity),
@@ -31176,7 +31840,8 @@ private:
     {
         auto const& wire = route.connection;
         auto const identity = composition_feedback_alignment_identity(
-            detach_identities.of(route.index), wire, index, layout, capacity);
+            storage_facts.detaches.of(route.index), wire,
+            index, layout, capacity);
         auto const representation = append_representation(projection_representation(
             route, layout, capacity, StorageKind::full_node_storage, true));
         auto persistent = append_synthetic_persistent_allocation(
@@ -31724,8 +32389,10 @@ private:
 /// @param input_timelines Slot-fed inputs to bind to retained windows.
 /// @param constant_producers Producer groups supplied from immutable values.
 /// @param operations Optional destination for step-local operation flags.
+/// @param facts Detach identities and operation counts reused in trials.
 std::expected<SampleStoragePlan, std::string> select_sample_storage(
     SampleStorageConnections storage_connections,
+    ContinuousStorageFacts const& facts,
     TickRegionStorageScopes const& scopes,
     std::size_t kernel_block_size,
     std::span<SampleSinkStorageRequest const> sinks,
@@ -31742,7 +32409,7 @@ std::expected<SampleStoragePlan, std::string> select_sample_storage(
         storage_connections.analysis, constant_producers);
     if (!constants) return std::unexpected(std::move(constants.error()));
     ContinuousStoragePlanner planner(
-        storage_connections, kernel_block_size, choices, operations);
+        storage_connections, kernel_block_size, choices, operations, facts);
     return planner.build(
         scopes, *constants, sinks, constant_inputs, input_timelines);
 }
@@ -32125,8 +32792,12 @@ std::expected<SampleStoragePlan, std::string> build_sample_storage_plan(
     auto scopes = prepare_tick_region_storage_scopes(
         storage_connections.analysis.schedule.topology, storage_connections.order);
     if (!scopes) return std::unexpected(std::move(scopes.error()));
+    auto valid = validate_sample_storage_routes(storage_connections);
+    if (!valid) return std::unexpected(std::move(valid.error()));
+    ContinuousStorageFacts const facts(
+        storage_connections.analysis, storage_connections.sample_connections);
     RealtimeStorageChoices const choices(cost_model);
-    return select_sample_storage(storage_connections, *scopes,
+    return select_sample_storage(storage_connections, facts, *scopes,
         kernel_block_size, sinks, constant_inputs, choices,
         input_timelines, constant_producers);
 }
@@ -32364,11 +33035,13 @@ private:
 /// Retain the realtime operand of a mixed input.
 /// @param plan Full graph, including the original upstream Coverage.
 /// @param connection Normalized Continuous route with mixed delivery.
-std::expected<SampleConnectionPlan, std::string>
+std::expected<std::unique_ptr<SampleConnectionPlan>, std::string>
 realtime_sample_partition(ConnectionAnalysisPlan const& plan,
     SampleConnectionPlan const& connection)
 {
-    return RealtimeContinuousPartition(plan, connection).build();
+    auto partition = RealtimeContinuousPartition(plan, connection).build();
+    if (!partition) return std::unexpected(std::move(partition.error()));
+    return std::make_unique<SampleConnectionPlan>(std::move(*partition));
 }
 
 } // namespace
@@ -32430,10 +33103,50 @@ initialized_sequential_input_value(
     return std::vector<std::byte>(first, first + bytes);
 }
 
-// Bundle indices stay valid while retries replace the order and lifetimes.
+using iv::details::SequentialInputInitialization;
+
+class ContinuousInputValues {
+    struct Value {
+        ContinuousValueStorageGeometry geometry;
+        SequentialInputInitialization initialization;
+        std::vector<std::byte> bytes;
+    };
+
+    PortMap<llvm::SmallVector<Value, 1>> values_;
+
+public:
+    /// Initialize each declared input value once for the resolved geometry.
+    /// @param port Concrete Sequential input in the working graph.
+    /// @param implementation Provides that input's type-owned initializer.
+    /// @param geometry Exact value shape passed to the initializer.
+    /// @param initialization Selects the neutral or disconnected value.
+    std::expected<std::span<std::byte const>, std::string> get(
+        NodeBundlePortId port, NodeImplementation const* implementation,
+        ContinuousValueStorageGeometry const& geometry,
+        SequentialInputInitialization initialization)
+    {
+        auto& values = values_[port];
+        auto const matches = [&](Value const& value) {
+            return value.geometry == geometry
+                && value.initialization == initialization;
+        };
+        auto const found = std::ranges::find_if(values, matches);
+        if (found != values.end()) return std::span{found->bytes};
+        auto bytes = initialized_sequential_input_value(
+            implementation, port.port_index, geometry, initialization);
+        if (!bytes) return std::unexpected(std::move(bytes.error()));
+        auto& value = values.emplace_back(
+            Value{geometry, initialization, std::move(*bytes)});
+        return std::span{value.bytes};
+    }
+};
+
+// Bundle indices and initialized values survive retries of the Tick order.
 struct RealtimePortInventory {
     std::vector<std::optional<std::size_t>> primitive_by_bundle;
     PlannedGraphNodes const& nodes;
+    mutable ContinuousInputValues input_values{};
+    mutable InputTimelineIdentities timeline_identities;
 
     /// Return the concrete primitive index for this configured bundle, if
     /// present.
@@ -32465,6 +33178,7 @@ std::expected<RealtimePortInventory, std::string> inventory_realtime_ports(
     RealtimePortInventory inventory{
         .primitive_by_bundle = std::vector<std::optional<std::size_t>>(bundle_count),
         .nodes = connections.nodes,
+        .timeline_identities{connections.realtime_port_states},
     };
     for (std::size_t index = 0; index < analysis.primitives.size(); ++index) {
         auto const bundle = analysis.primitives[index].bundle.node_bundle;
@@ -32482,27 +33196,42 @@ std::expected<RealtimePortInventory, std::string> inventory_realtime_ports(
     return inventory;
 }
 
-using DetachInitialValue = std::optional<std::vector<std::byte>>;
-
-/// Find existing initial values and destinations that need the neutral value.
-/// @param connection Owns the Continuous detach and contribution records.
-/// @return Writable slots in the order they are validated and filled.
-llvm::SmallVector<DetachInitialValue*, 4> continuous_detach_initial_values(
-    SampleConnectionPlan& connection)
+/// Visit the initial value of a whole-route detach and each detached term.
+/// @param connection Owns normalized route and contribution records.
+/// @param visit Receives each optional initial value by reference.
+void for_each_continuous_detach(auto& connection, auto visit)
 {
-    llvm::SmallVector<DetachInitialValue*, 4> values;
-    if (connection.detach) values.push_back(&connection.detach_initial_value);
+    if (connection.detach) visit(connection.detach_initial_value);
     for (auto& term : connection.routed_contributions) {
-        if (term.detach) values.push_back(&term.detach_initial_value);
+        if (term.detach) visit(term.detach_initial_value);
     }
-    return values;
+}
+
+/// Check whether a route needs its concrete input's neutral value.
+/// @param connection Owns detach slots with optional initial values.
+/// @return Whether a value is missing, or an error for invalid geometry.
+std::expected<bool, std::string> needs_continuous_detach_initializer(
+    SampleConnectionPlan const& connection)
+{
+    auto const bytes = connection.geometry.value_size_bytes;
+    bool missing = false;
+    bool invalid = false;
+    for_each_continuous_detach(connection, [&](auto const& value) {
+        missing |= !value;
+        invalid |= value && value->size() != bytes;
+    });
+    if (invalid)
+        return std::unexpected(
+            "GraphJit detach initial value does not match "
+            "resolved continuous geometry");
+    return missing;
 }
 
 /// Obtain the neutral value of the concrete input at the end of a detach.
 /// @param analysis Supplies the implementation for that primitive input.
 /// @param inventory Maps the destination bundle to a primitive index.
 /// @param connection Supplies the target port and resolved value geometry.
-std::expected<std::vector<std::byte>, std::string>
+std::expected<std::span<std::byte const>, std::string>
 detached_continuous_neutral_value(
     GraphAnalysis const& analysis, RealtimePortInventory const& inventory,
     SampleConnectionPlan const& connection)
@@ -32514,73 +33243,90 @@ detached_continuous_neutral_value(
             "GraphJit detached continuous input "
             "has no concrete target initializer");
     auto const implementation = analysis.primitives[*target].implementation;
-    using Init = iv::details::SequentialInputInitialization;
-    return initialized_sequential_input_value(
-        implementation, port.port_index, connection.geometry, Init::neutral);
+    auto const& geometry = connection.geometry;
+    using Init = SequentialInputInitialization;
+    return inventory.input_values.get(
+        port, implementation, geometry, Init::neutral);
 }
 
-/// Complete the initial values of a route before planning its ring storage.
+/// Copy a route to supply neutral values for its unspecified detaches.
 /// @param analysis Supplies concrete input initializers.
-/// @param inventory Maps target bundle to initializer implementation.
-/// @param connection Owns detach slots that may need the neutral input value.
-std::expected<void, std::string> initialize_continuous_detaches(
+/// @param inventory Maps the target bundle to its implementation.
+/// @param source Route with at least one missing, validated initializer.
+std::expected<std::unique_ptr<SampleConnectionPlan>, std::string>
+copy_with_continuous_detach_initializers(
     GraphAnalysis const& analysis, RealtimePortInventory const& inventory,
-    SampleConnectionPlan& connection)
+    SampleConnectionPlan const& source)
 {
-    auto const values = continuous_detach_initial_values(connection);
-    auto const bytes = connection.geometry.value_size_bytes;
-    constexpr auto wrong_size = "GraphJit detach initial value does not match "
-        "resolved continuous geometry";
-    bool missing = false;
-    for (auto const value : values) {
-        if (!*value) missing = true;
-        if (*value && (*value)->size() != bytes) return std::unexpected(wrong_size);
-    }
-    if (!missing) return {};
     auto neutral = detached_continuous_neutral_value(
-        analysis, inventory, connection);
+        analysis, inventory, source);
     if (!neutral) return std::unexpected(std::move(neutral.error()));
-    for (auto const value : values) {
-        if (!*value) *value = *neutral;
-    }
-    return {};
+    auto route = std::make_unique<SampleConnectionPlan>(source);
+    for_each_continuous_detach(*route, [&](auto& value) {
+        if (!value) value.emplace(neutral->begin(), neutral->end());
+    });
+    return route;
 }
 
-/// Select the Continuous route that will own realtime storage.
+/// Prepare a replacement only when storage needs a different route.
 /// @param analysis Supplies node-specific neutral values for detached routes.
 /// @param connections Owns deliveries used to partition mixed routes.
 /// @param inventory Maps the concrete destination to its initializer.
-/// @param source Route in connection-plan order, with all deliveries present.
-std::expected<SampleConnectionPlan, std::string>
+/// @param source Normalized route containing all deliveries.
+std::expected<std::unique_ptr<SampleConnectionPlan>, std::string>
 prepare_continuous_storage_connection(GraphAnalysis const& analysis,
     ConnectionAnalysisPlan const& connections,
     RealtimePortInventory const& inventory, SampleConnectionPlan const& source)
 {
-    if (has_realtime_delivery(source) && !is_entirely_realtime_delivery(source))
-        return realtime_sample_partition(connections, source);
-    auto connection = source;
-    auto initialized = initialize_continuous_detaches(
-        analysis, inventory, connection);
-    if (!initialized) return std::unexpected(std::move(initialized.error()));
-    return connection;
+    auto const mixed = has_realtime_delivery(source)
+        && !is_entirely_realtime_delivery(source);
+    if (mixed) return realtime_sample_partition(connections, source);
+    auto needed = needs_continuous_detach_initializer(source);
+    if (!needed) return std::unexpected(std::move(needed.error()));
+    if (!*needed) return nullptr;
+    return copy_with_continuous_detach_initializers(
+        analysis, inventory, source);
 }
 
-/// Prepare one Continuous storage route per configured connection, in order.
+struct PreparedSampleStorageRoutes {
+    std::vector<std::unique_ptr<SampleConnectionPlan>> owned;
+    std::vector<SampleConnectionPlan const*> replacements;
+
+    /// Overlay storage replacements on the original routes in index order.
+    /// @param connections Owns the normalized routes borrowed by the result.
+    SampleStorageRoutes view(ConnectionAnalysisPlan const& connections) const
+    {
+        return {connections.sample_connections, replacements};
+    }
+
+    /// Own a changed route and make it visible at the original route index.
+    /// @param index Index shared by producer groups and storage bindings.
+    /// @param count Total number of routes in the connection inventory.
+    /// @param route Filtered or completed route that storage should use.
+    void replace(std::size_t index, std::size_t count,
+        std::unique_ptr<SampleConnectionPlan> route)
+    {
+        if (replacements.empty()) replacements.resize(count);
+        replacements[index] = owned.emplace_back(std::move(route)).get();
+    }
+};
+
+/// Prepare the changed Continuous routes once for all Tick order candidates.
 /// @param analysis Supplies implementations used to initialize detached inputs.
 /// @param connections Full list of Continuous routes and their delivery modes.
 /// @param inventory Maps concrete inputs to primitive indices.
-std::expected<std::vector<SampleConnectionPlan>, std::string>
+std::expected<PreparedSampleStorageRoutes, std::string>
 prepare_sample_storage_connections(GraphAnalysis const& analysis,
     ConnectionAnalysisPlan const& connections,
     RealtimePortInventory const& inventory)
 {
-    std::vector<SampleConnectionPlan> routes;
-    routes.reserve(connections.sample_connections.size());
-    for (auto const& source : connections.sample_connections) {
+    PreparedSampleStorageRoutes routes;
+    auto const& original = connections.sample_connections;
+    for (std::size_t index = 0; index < original.size(); ++index) {
         auto route = prepare_continuous_storage_connection(
-            analysis, connections, inventory, source);
+            analysis, connections, inventory, original[index]);
         if (!route) return std::unexpected(std::move(route.error()));
-        routes.push_back(std::move(*route));
+        if (*route) routes.replace(index, original.size(), std::move(*route));
     }
     return routes;
 }
@@ -32609,6 +33355,11 @@ struct SampleInputFacts {
     ContinuousPortGeometry value{};
     bool has_connection = false;
     bool has_realtime_connection = false;
+    SequentialCoverageProjections coverage{};
+    std::optional<std::size_t> manual_control{};
+    std::optional<Sample> boundary_constant{};
+    std::optional<Sample> settled_control_value{};
+    bool needs_control_timeline = false;
 };
 
 struct SampleOutputFacts {
@@ -32622,10 +33373,25 @@ struct PrimitiveSamplePortFacts {
     std::vector<SampleOutputFacts> outputs;
 };
 
+struct ConnectedSampleInput {
+    std::size_t primitive;
+    std::size_t port;
+    std::size_t connection;
+};
+
+struct SettledSampleStageInput {
+    std::size_t target_index;
+    std::size_t value_index;
+};
+
 // Validated routes and value geometry survive a change to callback order.
 // Execution positions and lifetimes belong to the storage trial.
 struct PreparedSamplePorts {
     std::vector<PrimitiveSamplePortFacts> primitives;
+    std::vector<ConnectedSampleInput> sparse_inputs;
+    std::vector<SettledSampleStageInput> settled_stage_inputs;
+    std::vector<std::vector<std::byte>> settled_stage_values;
+    std::vector<ManualControlPlan> manual_controls;
     std::vector<ValidatedSampleSourceBinding> validated_sources;
     std::vector<ValidatedSampleTargetBinding> validated_targets;
     std::vector<SampleConstantProducerRequest> constant_producer_requests;
@@ -33174,6 +33940,28 @@ private:
         });
     }
 
+    /// Capture coverage and sparse storage needs for one normalized input.
+    /// @param index Selects the route supplying coverage and input geometry.
+    /// @param primitive Concrete consumer, if the route targets one.
+    Result plan_input_coverage(std::size_t index, Index primitive)
+    {
+        auto const& route = connections.sample_connections[index];
+        using Access = PlannedDestinationAccess;
+        if (!primitive || route.destination_access != Access::sequential)
+            return {};
+        auto const port = route.target_port.port_index;
+        auto& inputs = prepared.primitives[*primitive].inputs;
+        if (port >= inputs.size())
+            return Error("GraphJit coverage names an invalid input port");
+        auto coverage = sequential_connection_coverage_views(
+            connections, route);
+        if (!coverage) return Error(std::move(coverage.error()));
+        if (coverage->dynamic)
+            prepared.sparse_inputs.push_back({*primitive, port, index});
+        inputs[port].coverage = std::move(*coverage);
+        return {};
+    }
+
     /// Validate a Continuous connection and its realtime source and target
     /// facts.
     /// @param index Position of the connection in the normalized route list.
@@ -33181,7 +33969,8 @@ private:
     {
         auto const& route = connections.sample_connections[index];
         auto const primitive = mark_input_connected(route.target_port);
-        if (!has_realtime_delivery(route)) return {};
+        if (!has_realtime_delivery(route))
+            return plan_input_coverage(index, primitive);
         auto status = validate_realtime_route(route);
         if (!status) return status;
         status = validate_target(route, primitive);
@@ -33192,7 +33981,7 @@ private:
             ? canonical_read_latency(route) : projected_read_latency(route);
         if (!delay) return Error(std::move(delay.error()));
         append_target(index, *primitive, route, *delay);
-        return {};
+        return plan_input_coverage(index, primitive);
     }
 
     /// Validate routes in their resolved order before selecting storage.
@@ -33203,6 +33992,527 @@ private:
             if (!status) return status;
         }
         return {};
+    }
+};
+
+class ContinuousControlPreparation {
+    ConfiguredGraph const& graph;
+    GraphAnalysis const& analysis;
+    ConnectionAnalysisPlan const& connections;
+    ResolvedPortRealization const& realization;
+    RealtimePortInventory const& inventory;
+    PreparedSamplePorts& prepared;
+    std::set<NodeBundlePortId, NodeBundlePortIdLess> concrete_inputs;
+
+public:
+    /// Receive normalized routes and resolved Continuous callback inputs.
+    /// @param graph Supplies authored control values and input declarations.
+    /// @param analysis Supplies concrete Tick implementations.
+    /// @param routes Owns normalized module manual control routes.
+    /// @param realization Supplies input history lengths.
+    /// @param inventory Maps configured bundles to callback primitives.
+    /// @param prepared Owns input facts and receives controls in binding order.
+    ContinuousControlPreparation(ConfiguredGraph const& graph,
+        GraphAnalysis const& analysis, ConnectionAnalysisPlan const& routes,
+        ResolvedPortRealization const& realization,
+        RealtimePortInventory const& inventory, PreparedSamplePorts& prepared)
+        : graph(graph), analysis(analysis), connections(routes),
+          realization(realization), inventory(inventory), prepared(prepared)
+    {}
+
+    /// Bind boundary controls before concrete controls in every Tick order.
+    std::expected<void, std::string> build()
+    {
+        if (analysis.empty) return {};
+        auto ready = plan_boundary_controls();
+        if (!ready) return ready;
+        ready = plan_concrete_controls();
+        if (!ready) return ready;
+        bind_and_prepare_values();
+        return {};
+    }
+
+private:
+    /// Bind controls once and prepare each controlled input's settled value.
+    void bind_and_prepare_values()
+    {
+        PortMap<llvm::SmallVector<std::size_t, 2>> by_input;
+        auto& controls = prepared.manual_controls;
+        for (std::size_t index = 0; index < controls.size(); ++index) {
+            auto& control = controls[index];
+            bind_control(control, index);
+            by_input[control.configured.input].push_back(index);
+        }
+        for (auto const& [port, indices] : by_input)
+            prepare_control_value(port, indices);
+    }
+
+    /// Assign the first participating control of the port in final order.
+    /// @param control One ordered contribution to a concrete callback input.
+    /// @param index Position in the prepared control list.
+    void bind_control(ManualControlPlan& control, std::size_t index)
+    {
+        auto& inputs = prepared.primitives[control.primitive_index].inputs;
+        auto& binding = inputs[control.input_index].manual_control;
+        control.first_for_input = !binding;
+        if (control.participates && !binding) binding = index;
+    }
+
+    /// Include one settled boundary control in each destination channel.
+    /// @param values Shared accumulated Sample values in target channel order.
+    /// @param control Control and channel coefficients after route merging.
+    static void accumulate_settled_control(llvm::SmallVectorImpl<float>& values,
+        ManualControlPlan const& control)
+    {
+        auto const value = control.configured.settled_value.value;
+        if (values.empty()) values.resize(control.channel_coefficients.size());
+        for (std::size_t channel = 0; channel < values.size(); ++channel)
+            values[channel] += control.channel_coefficients[channel] * value;
+    }
+
+    /// Return a scalar only when all participating sources are undelayed,
+    /// settled boundary knobs and all target channels have the same value.
+    /// @param indices Controls in input binding order.
+    std::optional<Sample> compute_boundary_constant(
+        std::span<std::size_t const> indices)
+    {
+        llvm::SmallVector<float, 8> values;
+        for (auto index : indices) {
+            auto const& control = prepared.manual_controls[index];
+            if (!control.participates) continue;
+            auto const settled = control.boundary_source
+                && !control.configured.dynamic && !control.delay;
+            if (!settled) return std::nullopt;
+            accumulate_settled_control(values, control);
+        }
+        if (values.empty()) return std::nullopt;
+        auto const first = values.front();
+        auto const equal = std::ranges::all_of(values, [&](float value) {
+            return value == first;
+        });
+        if (!equal) return std::nullopt;
+        return Sample{first};
+    }
+
+    /// Reconcile all participating controls of one concrete input.
+    /// @param port Target whose layout and history select the timeline policy.
+    /// @param indices Its controls in boundary-first binding order.
+    void prepare_control_value(NodeBundlePortId port,
+        std::span<std::size_t const> indices)
+    {
+        auto& controls = prepared.manual_controls;
+        auto const& first = controls[indices.front()];
+        auto& inputs = prepared.primitives[first.primitive_index].inputs;
+        auto& input = inputs[first.input_index];
+        if (first.boundary_source) {
+            input.boundary_constant = compute_boundary_constant(indices);
+            assign_control_timelines(port, indices, input);
+        }
+        if (!input.manual_control) return;
+        auto const& active = controls[*input.manual_control];
+        input.needs_control_timeline = active.configured.dynamic
+            || (active.boundary_source && !input.boundary_constant);
+        if (input.needs_control_timeline) return;
+        input.settled_control_value = input.boundary_constant
+            .value_or(active.configured.settled_value);
+    }
+
+    /// Choose a common timeline policy when boundary controls feed this input.
+    /// @param port Target whose resolved history must be kept alive.
+    /// @param indices Ordered controls that can write its timeline.
+    /// @param input Effective connectivity and any folded boundary value.
+    void assign_control_timelines(NodeBundlePortId port,
+        std::span<std::size_t const> indices, SampleInputFacts const& input)
+    {
+        auto const bundle = port.node_bundle_handle;
+        auto const& resolved = realization.input(bundle, port.port_index);
+        auto const timeline = input.has_connection || resolved.history != 0
+            || !input.boundary_constant;
+        for (auto index : indices) {
+            auto& control = prepared.manual_controls[index];
+            if (control.participates) control.stages_timeline = timeline;
+        }
+    }
+
+    /// Check the callback has the requested Continuous input.
+    /// @param primitive Resolved primitive index.
+    /// @param port Authored index of the input.
+    bool has_input(std::size_t primitive, std::size_t port) const
+    {
+        return port < prepared.primitives[primitive].inputs.size();
+    }
+
+    /// Validate concrete controls and append them in declaration order.
+    std::expected<void, std::string> plan_concrete_controls()
+    {
+        for (auto const& configured : graph.manual_controls) {
+            auto result = plan_concrete_control(configured);
+            if (!result) return result;
+        }
+        return {};
+    }
+
+    /// Validate and register one concrete knob in declaration order.
+    /// @param configured Declared value, activation, target port and policy.
+    std::expected<void, std::string> plan_concrete_control(
+        ConfiguredManualControl const& configured)
+    {
+        if (configured.coverage_source) return {};
+        auto const bundle = configured.input.node_bundle_handle;
+        if (graph.node_bundles.bundle(bundle).is_subgraph()) return {};
+        auto primitive = control_primitive(configured.input);
+        if (!primitive) return std::unexpected(std::move(primitive.error()));
+        auto const port = configured.input.port_index;
+        auto const& input = prepared.primitives[*primitive].inputs[port];
+        auto const& geometry = input.value.geometry;
+        auto valid = check_control_input(configured.input, geometry);
+        if (!valid) return valid;
+        if (!concrete_inputs.insert(configured.input).second)
+            return std::unexpected("GraphJit manual controls contain two "
+                "values for one concrete input");
+        prepared.manual_controls.push_back(
+            concrete_control_plan(configured, *primitive, input));
+        return {};
+    }
+
+    /// Resolve the concrete Tick primitive selected by a manual control.
+    /// @param input Configured input port the user can control.
+    std::expected<std::size_t, std::string>
+    control_primitive(NodeBundlePortId input)
+    {
+        auto const primitive = inventory.primitive(input.node_bundle_handle);
+        if (!primitive || input.port_kind != PortKind::sample
+            || !has_input(*primitive, input.port_index)) {
+            return std::unexpected(
+                "GraphJit manual control does not select "
+                "a Tick continuous input");
+        }
+        auto const& impl = analysis.primitives[*primitive].implementation;
+        if (!impl || impl->tick_block.empty()) {
+            return std::unexpected(
+                "GraphJit manual controls require a Tick node input");
+        }
+        return *primitive;
+    }
+
+    /// Check the target accepts a scalar Sample manual contribution.
+    /// @param port Configured target port used to determine Sequential access.
+    /// @param geometry Resolved storage requirements of the input value.
+    std::expected<void, std::string> check_control_input(NodeBundlePortId port,
+        ContinuousValueStorageGeometry const& geometry)
+    {
+        auto const& bundles = graph.node_bundles;
+        auto const config = bundles.resolve_sample_input(port).config;
+        if (!is_sequential(config)) {
+            return std::unexpected(
+                "GraphJit manual controls require a "
+                "Sequential continuous input");
+        }
+        if (geometry.value_type != ContinuousValueTypeId::sample
+            || geometry.elements_per_value != 1
+            || geometry.value_size_bytes != sizeof(Sample)) {
+            return std::unexpected(
+                "GraphJit manual controls currently require "
+                "a scalar Sample input");
+        }
+        return {};
+    }
+
+    /// Derive participation and storage from the target's resolved connection.
+    /// @param configured Manual value and project override policy.
+    /// @param primitive Concrete node targeted by the control.
+    /// @param input Its normalized connectivity and coverage.
+    ManualControlPlan concrete_control_plan(
+        ConfiguredManualControl const& configured, std::size_t primitive,
+        SampleInputFacts const& input)
+    {
+        auto const port = configured.input.port_index;
+        auto const bundle = configured.input.node_bundle_handle;
+        auto const connected = input.has_connection;
+        auto const replace = configured.override_connections
+            && !configured.input_symbolic_node;
+        auto const mixed = configured.participation
+            == ManualControlParticipation::participate_with_connections;
+        auto const fallback = connected && !replace && !mixed;
+        auto const participates = replace || !connected || mixed
+            || (fallback && input.coverage.dynamic);
+        auto const timeline = participates && (connected || configured.dynamic
+            || realization.input(bundle, port).history != 0);
+        return {
+            .configured = configured,
+            .primitive_index = primitive,
+            .input_index = port,
+            .participates = participates,
+            .stages_timeline = timeline,
+            .fallback_only = fallback,
+        };
+    }
+
+    struct BoundaryControlKey {
+        ManualControlId const& control;
+        NodeBundlePortId port;
+        std::size_t delay;
+
+        /// Sort by the same identity fields that define control equality.
+        auto fields() const
+        {
+            auto const& bundle = port.node_bundle_handle;
+            return std::tie(control.node, control.port_name, control.kind,
+                bundle, port.port_kind, port.port_index, delay);
+        }
+
+        /// Compare stable authored knobs at a resolved port and delay.
+        /// @param other Key from another boundary route.
+        bool operator<(BoundaryControlKey const& other) const
+        {
+            return fields() < other.fields();
+        }
+    };
+
+    using ControlIndex = std::map<BoundaryControlKey, std::size_t>;
+
+    /// Validate a manual boundary route's concrete Sequential destination.
+    /// @param route Carries the authored control, destination and delay.
+    std::expected<std::size_t, std::string> boundary_control_primitive(
+        ManualSampleRoutePlan const& route)
+    {
+        if (route.control_index >= graph.manual_controls.size())
+            return std::unexpected(
+                "GraphJit manual route lost its source control");
+        auto const bundle = route.target.node_bundle_handle;
+        auto const primitive = inventory.primitive(bundle);
+        auto const port = route.target.port_index;
+        if (!primitive || !has_input(*primitive, port))
+            return std::unexpected(
+                "GraphJit module manual input "
+                "requires a Sequential Tick consumer");
+        auto const& inputs = prepared.primitives[*primitive].inputs;
+        auto const& geometry = inputs[port].value.geometry;
+        if (geometry.value_type != ContinuousValueTypeId::sample
+            || geometry.elements_per_value != 1)
+            return std::unexpected(
+                "GraphJit module manual route requires scalar Sample values");
+        constexpr auto limit = std::numeric_limits<std::size_t>::max();
+        if (route.delay > limit - route.read_latency)
+            return std::unexpected(
+                "GraphJit module manual route delay overflows");
+        return *primitive;
+    }
+
+    /// Resolve one boundary contribution in the target Sample layout. It
+    /// keeps the authored control id even when directed to a concrete input.
+    /// @param route Normalized coefficient and delay for this channel.
+    /// @param primitive Callback owning the checked target input.
+    std::expected<ManualControlPlan, std::string> lower_boundary_control(
+        ManualSampleRoutePlan const& route, std::size_t primitive)
+    {
+        auto const& bundles = graph.node_bundles;
+        auto const config = bundles.resolve_sample_input(route.target).config;
+        auto const count = channel_count(config.channel_layout);
+        if (route.target_channel >= count)
+            return std::unexpected(
+                "GraphJit module manual route has an invalid target channel");
+        auto configured = graph.manual_controls[route.control_index];
+        configured.input = route.target;
+        ManualControlPlan control{
+            .configured = std::move(configured), .primitive_index = primitive,
+            .input_index = route.target.port_index, .participates = true,
+            .boundary_source = true,
+            .channel_coefficients = std::vector<float>(count),
+            .delay = route.delay + route.read_latency,
+        };
+        auto const& metadata = sequential_input_metadata<Sample>(
+            sequential_input_properties(config));
+        auto const channel = route.target_channel;
+        auto const seed = route.initial_value.value_or(metadata.neutral_value);
+        control.channel_coefficients[channel] = route.coefficient;
+        control.delay_initial_values.resize(count);
+        auto const value = route.initial_coefficient * seed.value;
+        control.delay_initial_values[channel] = Sample{value};
+        return control;
+    }
+
+    /// Add another normalized contribution from the same authored knob.
+    /// The full channel vectors are summed in route order.
+    /// @param target First contribution to this port and delay.
+    /// @param addition Another contribution at the same port and delay.
+    static void add_boundary_contribution(ManualControlPlan& target,
+        ManualControlPlan const& addition)
+    {
+        auto& seeds = target.delay_initial_values;
+        auto& gains = target.channel_coefficients;
+        auto const& incoming_seeds = addition.delay_initial_values;
+        for (std::size_t channel = 0; channel < gains.size(); ++channel) {
+            gains[channel] += addition.channel_coefficients[channel];
+            seeds[channel].value += incoming_seeds[channel].value;
+        }
+    }
+
+    /// Merge an authored boundary route into its stable control entry.
+    /// @param route Normalized channel contribution.
+    /// @param boundary Accumulates controls in first-use order.
+    /// @param indices Identifies controls that share a knob, port and delay.
+    std::expected<void, std::string> append_boundary_route(
+        ManualSampleRoutePlan const& route,
+        std::vector<ManualControlPlan>& boundary, ControlIndex& indices)
+    {
+        auto const primitive = boundary_control_primitive(route);
+        if (!primitive) return std::unexpected(std::move(primitive.error()));
+        auto control = lower_boundary_control(route, *primitive);
+        if (!control) return std::unexpected(std::move(control.error()));
+        auto const& authored = graph.manual_controls[route.control_index];
+        BoundaryControlKey const key{authored.id, route.target, control->delay};
+        auto const next = boundary.size();
+        auto const [entry, inserted] = indices.try_emplace(key, next);
+        if (inserted) boundary.push_back(std::move(*control));
+        else add_boundary_contribution(boundary[entry->second], *control);
+        return {};
+    }
+
+    /// Merge channels of each boundary control in normalized route order.
+    std::expected<void, std::string> plan_boundary_controls()
+    {
+        auto& boundary = prepared.manual_controls;
+        ControlIndex indices;
+        for (auto const& route : connections.manual_sample_routes) {
+            auto added = append_boundary_route(route, boundary, indices);
+            if (!added) return added;
+        }
+        return {};
+    }
+};
+
+/// Read the value a disconnected Sequential input will see.
+//// @param input Holds the settled control or the resolved declared geometry.
+/// @param node Supplies the initializer and identity for its declared default.
+/// @param port Index of the input in the concrete callback.
+/// @param inventory Shares initialized bytes across all attempts and consumers.
+std::expected<std::span<std::byte const>, std::string> disconnected_input_bytes(
+    SampleInputFacts const& input, PrimitiveAnalysis const& node,
+    std::size_t port, RealtimePortInventory const& inventory)
+{
+    if (input.settled_control_value)
+        return std::as_bytes(std::span{&*input.settled_control_value, 1});
+    NodeBundlePortId const id{node.bundle.node_bundle, PortKind::sample, port};
+    using Init = SequentialInputInitialization;
+    return inventory.input_values.get(
+        id, node.implementation, input.value.geometry, Init::disconnected);
+}
+
+class SettledStageInputs {
+    using Result = std::expected<void, std::string>;
+    using Error = std::unexpected<std::string>;
+
+    GraphAnalysis const& analysis;
+    ConnectionAnalysisPlan const& connections;
+    RealtimePortInventory const& inventory;
+    PreparedSamplePorts& prepared;
+    std::unordered_map<std::size_t, std::size_t> value_by_stage;
+
+public:
+    /// Resolve constant stage outputs before any candidate needs their bytes.
+    /// @param graph Concrete primitive implementations in binding order.
+    /// @param routes Normalized Continuous deliveries.
+    /// @param index Maps bundles to primitives and shares input values.
+    /// @param ports Receives the folded values and matching target indices.
+    SettledStageInputs(GraphAnalysis const& graph,
+        ConnectionAnalysisPlan const& routes,
+        RealtimePortInventory const& index, PreparedSamplePorts& ports)
+        : analysis(graph), connections(routes), inventory(index),
+          prepared(ports)
+    {}
+
+    /// Find eligible identity routes and prepare one value per supplying stage.
+    Result build()
+    {
+        auto const count = prepared.validated_targets.size();
+        for (std::size_t target = 0; target < count; ++target) {
+            auto ready = prepare_target(target);
+            if (!ready) return ready;
+        }
+        return {};
+    }
+
+private:
+    /// Select an identity route reading one disconnected module-input stage.
+    /// @param connection Normalized route that supplies a concrete input.
+    std::optional<std::size_t>
+    settled_stage(SampleConnectionPlan const& connection) const
+    {
+        using Access = PlannedDestinationAccess;
+        auto const& timings = connection.source_channel_timings;
+        if (connection.destination_access != Access::sequential
+            || !is_entirely_realtime_delivery(connection)
+            || !connection.projection_contributions.empty()
+            || !connection.routed_contributions.empty()
+            || !connection.transform.empty()
+            || connection.detach || timings.empty()
+            || connection.source_type != connection.target_type) {
+            return std::nullopt;
+        }
+        auto const bundle = timings.front().source.bundle;
+        if (!identity_stage_source(connection, bundle)) return std::nullopt;
+        auto const stage = inventory.primitive(bundle);
+        if (!stage) return std::nullopt;
+        auto const& impl = analysis.primitives[*stage].implementation;
+        if (!impl->resolved_module_input) return std::nullopt;
+        auto const& input = prepared.primitives[*stage].inputs.front();
+        if (input.has_connection || input.needs_control_timeline)
+            return std::nullopt;
+        return stage;
+    }
+
+    /// Require source channels to be one stage's exact identity layout.
+    /// @param connection The normalized source channels in target order.
+    /// @param bundle The stage expected to supply every channel.
+    static bool identity_stage_source(SampleConnectionPlan const& connection,
+        NodeBundleHandle bundle)
+    {
+        auto const& timings = connection.source_channel_timings;
+        for (std::size_t index = 0; index < timings.size(); ++index) {
+            auto const& timing = timings[index];
+            auto const& source = timing.source;
+            auto const identity = source.bundle == bundle
+                && source.channel == index && !timing.detach;
+            if (!identity) return false;
+        }
+        return true;
+    }
+
+    /// Record the source constant when the consumer has the same geometry.
+    /// @param index Selects a validated Sequential consumer.
+    Result prepare_target(std::size_t index)
+    {
+        auto const& target = prepared.validated_targets[index];
+        auto const connection = target.connection_index;
+        auto const& route = connections.sample_connections[connection];
+        auto const stage = settled_stage(route);
+        if (!stage) return {};
+        auto const& source = prepared.primitives[*stage].inputs.front();
+        auto const& ports = prepared.primitives[target.target_primitive];
+        auto const& destination = ports.inputs[target.target_port];
+        if (source.value.geometry != destination.value.geometry) return {};
+        auto value = prepare_value(*stage, source);
+        if (!value) return Error(std::move(value.error()));
+        prepared.settled_stage_inputs.push_back({index, *value});
+        return {};
+    }
+
+    /// Keep the first value of a stage for every eligible consumer.
+    /// @param stage Concrete primitive that produces the constant.
+    /// @param input Its settled Sequential input facts.
+    std::expected<std::size_t, std::string> prepare_value(
+        std::size_t stage, SampleInputFacts const& input)
+    {
+        auto& values = prepared.settled_stage_values;
+        auto const next = values.size();
+        auto const [slot, added] = value_by_stage.try_emplace(stage, next);
+        if (!added) return slot->second;
+        auto const& node = analysis.primitives[stage];
+        auto value = disconnected_input_bytes(input, node, 0, inventory);
+        if (!value) return Error(std::move(value.error()));
+        values.emplace_back(value->begin(), value->end());
+        return slot->second;
     }
 };
 
@@ -33221,10 +34531,19 @@ std::expected<PreparedSamplePorts, std::string> prepare_sample_ports(
     RealtimePortInventory const& inventory,
     std::span<std::optional<Sample> const> static_sample_values)
 {
-    return ContinuousPortFacts{
+    auto prepared = ContinuousPortFacts{
         graph, analysis, connections, realization,
         inventory, static_sample_values,
     }.build();
+    if (!prepared) return prepared;
+    ContinuousControlPreparation controls{
+        graph, analysis, connections, realization, inventory, *prepared};
+    auto ready = controls.build();
+    if (!ready) return std::unexpected(std::move(ready.error()));
+    ready = SettledStageInputs{analysis, connections, inventory, *prepared}
+        .build();
+    if (!ready) return std::unexpected(std::move(ready.error()));
+    return prepared;
 }
 
 // Requests whose execution positions refer to one Tick callback order.
@@ -33588,14 +34907,8 @@ public:
     {
         if (analysis.empty) return ContinuousPortRequests{};
         initialize_callback_ports();
-        auto ready = plan_connected_coverage();
-        if (!ready) return std::unexpected(std::move(ready.error()));
-        ready = plan_concrete_controls();
-        if (!ready) return std::unexpected(std::move(ready.error()));
-        ready = plan_boundary_controls();
-        if (!ready) return std::unexpected(std::move(ready.error()));
-        plan_control_timelines();
-        ready = request_disconnected_storage();
+        requests.manual_controls = prepared.manual_controls;
+        auto ready = request_disconnected_storage();
         if (!ready) return std::unexpected(std::move(ready.error()));
         ready = request_mixed_input_timelines();
         if (!ready) return std::unexpected(std::move(ready.error()));
@@ -33624,21 +34937,17 @@ private:
     PreparedSamplePorts const& prepared;
     decltype(prepared.validated_targets) const& validated_targets;
     ContinuousPortRequests requests{};
-    struct InputControls {
-        std::vector<std::size_t> controls;
-        bool has_boundary = false;
-        bool constant_known = false;
-        std::optional<Sample> constant;
-    };
+    std::vector<std::vector<std::optional<std::size_t>>> input_timelines;
 
-    std::vector<std::vector<InputControls>> controls_for_input;
-
-    /// Set the geometry and pace of each callback port.
+    /// Create callback bindings and request slots in the same port order.
     void initialize_callback_ports()
     {
         requests.primitives.reserve(prepared.primitives.size());
-        for (auto const& facts : prepared.primitives)
+        input_timelines.reserve(prepared.primitives.size());
+        for (auto const& facts : prepared.primitives) {
             append_callback_ports(facts);
+            input_timelines.emplace_back(facts.inputs.size());
+        }
     }
 
     /// Initialize one primitive's input and output binding arrays.
@@ -33652,6 +34961,8 @@ private:
             primitive.inputs.push_back({
                 .geometry = input.value.geometry,
                 .absolute_pace_exponent = input.value.absolute_pace_exponent,
+                .manual_control = input.manual_control,
+                .resolves_coverage = input.coverage.dynamic,
             });
         }
         for (auto const& output : facts.outputs) {
@@ -33671,409 +34982,6 @@ private:
         return prepared.primitives[primitive].inputs[port].has_connection;
     }
 
-    /// Set a callback input's coverage before resolving manual controls.
-    /// @param connection Supplies combined and per-operand projections.
-    std::expected<void, std::string> bind_connected_coverage(
-        SampleConnectionPlan const& connection)
-    {
-        if (connection.destination_access != PlannedDestinationAccess::sequential)
-            return {};
-        auto const port = connection.target_port;
-        auto const primitive = inventory.primitive(port.node_bundle_handle);
-        if (!primitive) return {};
-        auto coverage = sequential_connection_coverage_views(
-            connections, connection);
-        if (!coverage) return std::unexpected(std::move(coverage.error()));
-        auto& input = requests.primitives[*primitive].inputs[port.port_index];
-        input.coverage_projections = std::move(coverage->complete);
-        input.realtime_coverage_projections = std::move(coverage->realtime);
-        input.background_coverage_projections = std::move(coverage->background);
-        input.resolves_coverage = coverage->dynamic;
-        return {};
-    }
-
-    /// Record every Sequential input's live and background coverage sources.
-    std::expected<void, std::string> plan_connected_coverage()
-    {
-        for (auto const& connection : connections.sample_connections) {
-            auto bound = bind_connected_coverage(connection);
-            if (!bound) return bound;
-        }
-        return {};
-    }
-
-    /// Validate and bind concrete controls that can supply input values.
-    std::expected<void, std::string> plan_concrete_controls()
-    {
-        for (auto const& configured : graph.manual_controls) {
-            auto result = plan_concrete_control(configured);
-            if (!result) return result;
-        }
-        return {};
-    }
-
-    /// Validate and register one concrete knob in declaration order.
-    /// @param configured Declared value, activation, target port and policy.
-    std::expected<void, std::string> plan_concrete_control(
-        ConfiguredManualControl const& configured)
-    {
-        if (configured.coverage_source) return {};
-        auto const bundle = configured.input.node_bundle_handle;
-        if (graph.node_bundles.bundle(bundle).is_subgraph()) return {};
-        auto primitive = control_primitive(configured.input);
-        if (!primitive) return std::unexpected(std::move(primitive.error()));
-        auto const port = configured.input.port_index;
-        auto& binding = requests.primitives[*primitive].inputs[port];
-        auto valid = check_control_input(configured.input, binding);
-        if (!valid) return valid;
-        auto const index = requests.manual_controls.size();
-        requests.manual_controls.push_back(
-            concrete_control_plan(configured, *primitive, binding));
-        binding.manual_control = index;
-        return {};
-    }
-
-    /// Resolve the concrete Tick primitive selected by a manual control.
-    /// @param input Configured input port the user can control.
-    std::expected<std::size_t, std::string>
-    control_primitive(NodeBundlePortId input)
-    {
-        auto const primitive = inventory.primitive(input.node_bundle_handle);
-        if (!primitive || input.port_kind != PortKind::sample
-            || input.port_index >= requests.primitives[*primitive].inputs.size()) {
-            return std::unexpected(
-                "GraphJit manual control does not select "
-                "a Tick continuous input");
-        }
-        auto const& impl = analysis.primitives[*primitive].implementation;
-        if (!impl || impl->tick_block.empty()) {
-            return std::unexpected(
-                "GraphJit manual controls require a Tick node input");
-        }
-        return *primitive;
-    }
-
-    /// Check the target accepts a unique scalar Sample manual contribution.
-    /// @param port Configured target port used to determine Sequential access.
-    /// @param binding Lowered geometry and any already registered control.
-    std::expected<void, std::string> check_control_input(NodeBundlePortId port,
-        PrimitiveSampleInputBindingPlan const& binding)
-    {
-        auto const config = graph.node_bundles.resolve_sample_input(port).config;
-        if (!is_sequential(config)) {
-            return std::unexpected(
-                "GraphJit manual controls require a "
-                "Sequential continuous input");
-        }
-        auto const& geometry = binding.geometry;
-        if (geometry.value_type != ContinuousValueTypeId::sample
-            || geometry.elements_per_value != 1
-            || geometry.value_size_bytes != sizeof(Sample)) {
-            return std::unexpected(
-                "GraphJit manual controls currently require "
-                "a scalar Sample input");
-        }
-        if (binding.manual_control) {
-            return std::unexpected("GraphJit manual controls contain two "
-                "values for one concrete input");
-        }
-        return {};
-    }
-
-    /// Derive participation and storage from the target's resolved connection.
-    /// @param configured Manual value and project override policy.
-    /// @param primitive Concrete node targeted by the control.
-    /// @param binding Its solved input layout and sparse coverage mode.
-    ManualControlPlan concrete_control_plan(
-        ConfiguredManualControl const& configured, std::size_t primitive,
-        PrimitiveSampleInputBindingPlan const& binding)
-    {
-        auto const port = configured.input.port_index;
-        auto const bundle = configured.input.node_bundle_handle;
-        auto const connected = has_connection(primitive, port);
-        auto const replace = configured.override_connections
-            && !configured.input_symbolic_node;
-        auto const mixed = configured.participation
-            == ManualControlParticipation::participate_with_connections;
-        auto const fallback = connected && !replace && !mixed;
-        auto const participates = replace || !connected || mixed
-            || (fallback && binding.resolves_coverage);
-        auto const timeline = participates && (connected || configured.dynamic
-            || realization.input(bundle, port).history != 0);
-        return {
-            .configured = configured,
-            .primitive_index = primitive,
-            .input_index = port,
-            .participates = participates,
-            .stages_timeline = timeline,
-            .fallback_only = fallback,
-        };
-    }
-
-    struct BoundaryControlKey {
-        ManualControlId const& control;
-        NodeBundlePortId port;
-        std::size_t delay;
-
-        /// Sort by the same identity fields that define control equality.
-        auto fields() const
-        {
-            return std::tie(control.node, control.port_name, control.kind,
-                port.node_bundle_handle, port.port_kind, port.port_index, delay);
-        }
-
-        /// Compare stable authored knobs at a resolved port and delay.
-        /// @param other Key from another boundary route.
-        bool operator<(BoundaryControlKey const& other) const
-        {
-            return fields() < other.fields();
-        }
-    };
-
-    using ControlIndex = std::map<BoundaryControlKey, std::size_t>;
-
-    /// Validate a manual boundary route's concrete Sequential destination.
-    /// @param route Carries the authored control, destination and delay.
-    std::expected<std::size_t, std::string> boundary_control_primitive(
-        ManualSampleRoutePlan const& route)
-    {
-        if (route.control_index >= graph.manual_controls.size())
-            return std::unexpected(
-                "GraphJit manual route lost its source control");
-        auto const primitive = inventory.primitive(route.target.node_bundle_handle);
-        auto const port = route.target.port_index;
-        if (!primitive || port >= requests.primitives[*primitive].inputs.size())
-            return std::unexpected(
-                "GraphJit module manual input "
-                "requires a Sequential Tick consumer");
-        auto const& inputs = requests.primitives[*primitive].inputs;
-        auto const geometry = inputs[port].geometry;
-        if (geometry.value_type != ContinuousValueTypeId::sample
-            || geometry.elements_per_value != 1)
-            return std::unexpected(
-                "GraphJit module manual route requires scalar Sample values");
-        constexpr auto limit = std::numeric_limits<std::size_t>::max();
-        if (route.delay > limit - route.read_latency)
-            return std::unexpected(
-                "GraphJit module manual route delay overflows");
-        return *primitive;
-    }
-
-    /// Resolve one boundary contribution in the target Sample layout. It
-    /// keeps the authored control id even when directed to a concrete input.
-    /// @param route Normalized coefficient and delay for this channel.
-    /// @param primitive Callback owning the checked target input.
-    std::expected<ManualControlPlan, std::string> lower_boundary_control(
-        ManualSampleRoutePlan const& route, std::size_t primitive)
-    {
-        auto const& bundles = graph.node_bundles;
-        auto const config = bundles.resolve_sample_input(route.target).config;
-        auto const count = channel_count(config.channel_layout);
-        if (route.target_channel >= count)
-            return std::unexpected(
-                "GraphJit module manual route has an invalid target channel");
-        auto configured = graph.manual_controls[route.control_index];
-        configured.input = route.target;
-        ManualControlPlan control{
-            .configured = std::move(configured), .primitive_index = primitive,
-            .input_index = route.target.port_index, .participates = true,
-            .boundary_source = true,
-            .channel_coefficients = std::vector<float>(count),
-            .delay = route.delay + route.read_latency,
-        };
-        auto const& metadata = sequential_input_metadata<Sample>(
-            sequential_input_properties(config));
-        auto const channel = route.target_channel;
-        auto const seed = route.initial_value.value_or(metadata.neutral_value);
-        control.channel_coefficients[channel] = route.coefficient;
-        control.delay_initial_values.resize(count);
-        auto const value = route.initial_coefficient * seed.value;
-        control.delay_initial_values[channel] = Sample{value};
-        return control;
-    }
-
-    /// Add another normalized contribution from the same authored knob.
-    /// The full channel vectors are summed in route order.
-    /// @param target First contribution to this port and delay.
-    /// @param addition Another contribution at the same port and delay.
-    static void add_boundary_contribution(ManualControlPlan& target,
-        ManualControlPlan const& addition)
-    {
-        auto& seeds = target.delay_initial_values;
-        auto& gains = target.channel_coefficients;
-        for (std::size_t channel = 0; channel < gains.size(); ++channel) {
-            gains[channel] += addition.channel_coefficients[channel];
-            seeds[channel].value += addition.delay_initial_values[channel].value;
-        }
-    }
-
-    /// Merge an authored boundary route into its stable control entry.
-    /// @param route Normalized channel contribution.
-    /// @param boundary Accumulates controls in first-use order.
-    /// @param indices Identifies controls that share a knob, port and delay.
-    std::expected<void, std::string> append_boundary_route(
-        ManualSampleRoutePlan const& route,
-        std::vector<ManualControlPlan>& boundary, ControlIndex& indices)
-    {
-        auto const primitive = boundary_control_primitive(route);
-        if (!primitive) return std::unexpected(std::move(primitive.error()));
-        auto control = lower_boundary_control(route, *primitive);
-        if (!control) return std::unexpected(std::move(control.error()));
-        auto const& authored = graph.manual_controls[route.control_index];
-        BoundaryControlKey const key{authored.id, route.target, control->delay};
-        auto const [entry, inserted] = indices.try_emplace(key, boundary.size());
-        if (inserted) boundary.push_back(std::move(*control));
-        else add_boundary_contribution(boundary[entry->second], *control);
-        return {};
-    }
-
-    /// Return the first manual control index assigned to this concrete port.
-    /// @param control One planned contribution to a concrete callback input.
-    std::optional<std::size_t>&
-    control_binding(ManualControlPlan const& control)
-    {
-        auto& primitive = requests.primitives[control.primitive_index];
-        return primitive.inputs[control.input_index].manual_control;
-    }
-
-    /// Put the boundary contributions before any concrete knob and assign
-    /// each input the first participating control in that order.
-    /// @param boundary Merged public-input knobs in authored order.
-    void bind_ordered_controls(std::vector<ManualControlPlan> boundary)
-    {
-        auto& controls = requests.manual_controls;
-        for (auto const& control : controls) control_binding(control).reset();
-        boundary.insert(boundary.end(), std::make_move_iterator(controls.begin()),
-            std::make_move_iterator(controls.end()));
-        controls = std::move(boundary);
-        for (std::size_t index = 0; index < controls.size(); ++index) {
-            auto& control = controls[index];
-            auto& binding = control_binding(control);
-            control.first_for_input = !binding;
-            if (control.participates && !binding) binding = index;
-        }
-    }
-
-    /// Merge module controls before assigning them and concrete controls to
-    /// each input. Distinct authored ids remain independently controllable.
-    std::expected<void, std::string> plan_boundary_controls()
-    {
-        std::vector<ManualControlPlan> boundary;
-        ControlIndex indices;
-        for (auto const& route : connections.manual_sample_routes) {
-            auto added = append_boundary_route(route, boundary, indices);
-            if (!added) return added;
-        }
-        bind_ordered_controls(std::move(boundary));
-        return {};
-    }
-
-    /// Index the controls that contribute to each input's candidate timeline.
-    void index_controls_for_inputs()
-    {
-        controls_for_input.resize(requests.primitives.size());
-        for (std::size_t index = 0; index < requests.primitives.size(); ++index) {
-            auto const count = requests.primitives[index].inputs.size();
-            controls_for_input[index].resize(count);
-        }
-        auto const count = requests.manual_controls.size();
-        for (std::size_t index = 0; index < count; ++index) {
-            auto const& control = requests.manual_controls[index];
-            auto& inputs = controls_for_input[control.primitive_index];
-            auto& input = inputs[control.input_index];
-            input.controls.push_back(index);
-            input.has_boundary |= control.boundary_source;
-        }
-    }
-
-    /// Include one settled boundary control in each destination channel.
-    /// @param values Shared accumulated Sample values in target channel order.
-    /// @param control Control and channel coefficients after route merging.
-    static void accumulate_settled_control(llvm::SmallVectorImpl<float>& values,
-        ManualControlPlan const& control)
-    {
-        auto const value = control.configured.settled_value.value;
-        if (values.empty()) values.resize(control.channel_coefficients.size());
-        for (std::size_t channel = 0; channel < values.size(); ++channel)
-            values[channel] += control.channel_coefficients[channel] * value;
-    }
-
-    /// Return a scalar only when all participating sources are undelayed,
-    /// settled boundary knobs and all target channels have the same value.
-    /// @param input Indexed incoming controls of one concrete input.
-    std::optional<Sample> compute_boundary_constant(InputControls const& input)
-    {
-        llvm::SmallVector<float, 8> values;
-        for (auto index : input.controls) {
-            auto const& control = requests.manual_controls[index];
-            if (!control.participates) continue;
-            auto const settled = control.boundary_source
-                && !control.configured.dynamic && !control.delay;
-            if (!settled) return std::nullopt;
-            accumulate_settled_control(values, control);
-        }
-        if (values.empty()) return std::nullopt;
-        auto const first = values.front();
-        auto const equal = std::ranges::all_of(values, [&](float value) {
-            return value == first;
-        });
-        if (!equal) return std::nullopt;
-        return Sample{first};
-    }
-
-    /// Compute a settled shared boundary value at most once per input.
-    /// @param primitive Callback primitive receiving the control.
-    /// @param port Continuous input index within that primitive.
-    std::optional<Sample>
-    boundary_constant(std::size_t primitive, std::size_t port)
-    {
-        auto& input = controls_for_input[primitive][port];
-        if (!input.constant_known) {
-            input.constant = compute_boundary_constant(input);
-            input.constant_known = true;
-        }
-        return input.constant;
-    }
-
-    /// Determine whether these participating controls need an input timeline.
-    /// @param control One control on the concrete input under consideration.
-    void assign_control_timeline(ManualControlPlan& control)
-    {
-        if (!control.participates) return;
-        auto const primitive = control.primitive_index;
-        auto const port = control.input_index;
-        if (!controls_for_input[primitive][port].has_boundary) return;
-        auto const bundle = control.configured.input.node_bundle_handle;
-        auto const& resolved = realization.input(bundle, port);
-        control.stages_timeline = has_connection(primitive, port)
-            || resolved.history != 0 || !boundary_constant(primitive, port);
-    }
-
-    /// Resolve one timeline policy for each input's authored knob combination.
-    void plan_control_timelines()
-    {
-        index_controls_for_inputs();
-        for (auto& control : requests.manual_controls)
-            assign_control_timeline(control);
-    }
-
-    /// Read the initialized bytes of a Continuous input's neutral or default.
-    /// @param primitive_index Native initializer owner.
-    /// @param port Continuous port index in the primitive binding.
-    /// @param initialization Whether to initialize neutral or disconnected
-    /// data.
-    std::expected<std::vector<std::byte>, std::string> initialized_input_value(
-        std::size_t primitive_index,
-        std::size_t port,
-        iv::details::SequentialInputInitialization initialization)
-    {
-        return initialized_sequential_input_value(
-            analysis.primitives[primitive_index].implementation,
-            port,
-            requests.primitives[primitive_index].inputs[port].geometry,
-            initialization);
-    }
-
     /// Resolve the geometry, neutral value and identity of a new input
     /// timeline.
     /// @param primitive Index of the concrete input's owner.
@@ -34082,21 +34990,23 @@ private:
     std::expected<SampleInputTimelineRequest, std::string> plan_input_timeline(
         std::size_t primitive, std::size_t port, std::size_t position)
     {
-        using Init = iv::details::SequentialInputInitialization;
-        auto neutral = initialized_input_value(primitive, port, Init::neutral);
-        if (!neutral) return std::unexpected(std::move(neutral.error()));
-        auto const bundle = analysis.primitives[primitive].bundle.node_bundle;
-        auto identity = input_timeline_migration_identity(
-            connections.realtime_port_states, {bundle, PortKind::sample, port},
-            "graphjit.sample.input_timeline");
-        if (!identity) return std::unexpected(std::move(identity.error()));
+        auto const& node = analysis.primitives[primitive];
         auto const& input = requests.primitives[primitive].inputs[port];
+        auto const bundle = node.bundle.node_bundle;
+        NodeBundlePortId const id{bundle, PortKind::sample, port};
+        using Init = SequentialInputInitialization;
+        auto neutral = inventory.input_values.get(
+            id, node.implementation, input.geometry, Init::neutral);
+        if (!neutral) return std::unexpected(std::move(neutral.error()));
+        auto identity = inventory.timeline_identities.get(id);
+        if (!identity) return std::unexpected(std::move(identity.error()));
         return SampleInputTimelineRequest{
             .channel_layout = input.channel_layout, .geometry = input.geometry,
             .absolute_pace_exponent = input.absolute_pace_exponent,
-            .history = input.history, .neutral_value = std::move(*neutral),
+            .history = input.history,
+            .neutral_value = {neutral->begin(), neutral->end()},
             .execution_position = position,
-            .migration_identity = std::move(*identity),
+            .migration_identity = std::string(*identity),
         };
     }
 
@@ -34110,16 +35020,15 @@ private:
         bool bind = true)
     {
         auto& inputs = requests.timeline_inputs;
-        auto const existing = std::ranges::find_if(inputs, [&](auto const& input) {
-            return input.primitive == primitive && input.port == port;
-        });
-        if (existing != inputs.end()) {
-            existing->bind |= bind;
+        auto& index = input_timelines[primitive][port];
+        if (index) {
+            inputs[*index].bind |= bind;
             return {};
         }
 
         auto request = plan_input_timeline(primitive, port, position);
         if (!request) return std::unexpected(std::move(request.error()));
+        index = inputs.size();
         inputs.push_back({
             .primitive = primitive, .port = port, .bind = bind,
             .has_connection = has_connection(primitive, port),
@@ -34174,43 +35083,16 @@ private:
         binding.read_latency = 0;
     }
 
-    /// Select a retained timeline when the knob changes or different
-    /// boundary contributions cannot be folded into a single constant.
-    /// @param input Selects the active manual control and cached constant.
-    bool requires_control_timeline(DisconnectedPort input)
-    {
-        auto const index = input_binding(input).manual_control;
-        if (!index) return false;
-        auto const& control = requests.manual_controls[*index];
-        if (control.configured.dynamic) return true;
-        if (!control.boundary_source) return false;
-        return !boundary_constant(input.primitive, input.index);
-    }
-
-    /// Prepare the declared default, or its settled manual replacement.
-    /// @param input Disconnected Sequential input and callback metadata.
-    std::expected<std::vector<std::byte>, std::string> disconnected_input_value(
-        DisconnectedPort input)
-    {
-        auto value = initialized_input_value(input.primitive, input.index,
-            iv::details::SequentialInputInitialization::disconnected);
-        if (!value) return value;
-        auto const index = input_binding(input).manual_control;
-        if (!index) return value;
-        auto const& control = requests.manual_controls[*index];
-        auto const selected = boundary_constant(input.primitive, input.index)
-            .value_or(control.configured.settled_value);
-        std::memcpy(value->data(), &selected, sizeof(selected));
-        return value;
-    }
-
     /// Bind an immutable constant and reserve any history needed when the
     /// same knob later changes to its dynamic counterpart.
     /// @param input Callback input, with its declared geometry and pace.
     std::expected<void, std::string>
     request_disconnected_constant(DisconnectedPort input)
     {
-        auto value = disconnected_input_value(input);
+        auto const& facts = prepared.primitives[input.primitive].inputs;
+        auto const& node = analysis.primitives[input.primitive];
+        auto value = disconnected_input_bytes(
+            facts[input.index], node, input.index, inventory);
         if (!value) return std::unexpected(std::move(value.error()));
         auto const& binding = input_binding(input);
         auto const layout = binding.channel_layout;
@@ -34219,7 +35101,8 @@ private:
         requests.constant_input_requests.push_back({
             .channel_layout = layout, .geometry = binding.geometry,
             .absolute_pace_exponent = binding.absolute_pace_exponent,
-            .default_value = std::move(*value), .execution_position = input.position,
+            .default_value = {value->begin(), value->end()},
+            .execution_position = input.position,
         });
         if (!binding.manual_control) return {};
         return request_input_timeline(
@@ -34260,7 +35143,7 @@ private:
         }
         describe_disconnected_history(input, config.channel_layout);
         if (*invocation) return request_invocation_input(input);
-        if (requires_control_timeline(input))
+        if (facts.needs_control_timeline)
             return request_input_timeline(
                 input.primitive, input.index, input.position);
         return request_disconnected_constant(input);
@@ -34372,7 +35255,8 @@ private:
         binding.history = realization.input(bundle, port).history;
         auto const position = execution_position_for_bundle(bundle);
         if (!position) return std::unexpected(std::move(position.error()));
-        auto const bind = connected || !boundary_constant(primitive, port);
+        auto const& facts = prepared.primitives[primitive].inputs[port];
+        auto const bind = connected || !facts.boundary_constant;
         return request_input_timeline(primitive, port, *position, bind);
     }
 
@@ -34387,165 +35271,74 @@ private:
     }
 
     /// Give a sparse input its own target storage and neutral fallback.
-    /// @param connection Supplies the sparse route and the target port
-    /// geometry.
+    /// @param target Concrete input and route providing its layout and history.
     std::expected<void, std::string> request_sparse_input_timeline(
-        SampleConnectionPlan const& connection)
+        ConnectedSampleInput target)
     {
-        if (connection.destination_access != PlannedDestinationAccess::sequential)
-            return {};
-        auto const target = connection.target_port;
-        auto const primitive = inventory.primitive(target.node_bundle_handle);
-        if (!primitive) return {};
-        auto const port = target.port_index;
-        auto& binding = requests.primitives[*primitive].inputs[port];
-        if (!binding.resolves_coverage) return {};
-
-        // A realtime-only binding may not have its route geometry yet.
-        binding.channel_layout = connection.target_layout;
-        binding.history = connection.target_history;
-        using Init = iv::details::SequentialInputInitialization;
-        auto neutral = initialized_input_value(*primitive, port, Init::neutral);
-        if (!neutral) return std::unexpected(std::move(neutral.error()));
-        binding.neutral_value = std::move(*neutral);
-        binding.fallback_value = binding.neutral_value;
-        auto const bundle = target.node_bundle_handle;
+        auto const [primitive, port, connection] = target;
+        auto const& route = connections.sample_connections[connection];
+        auto& binding = requests.primitives[primitive].inputs[port];
+        binding.channel_layout = route.target_layout;
+        binding.history = route.target_history;
+        auto const bundle = route.target_port.node_bundle_handle;
         auto const position = execution_position_for_bundle(bundle);
         if (!position) return std::unexpected(std::move(position.error()));
-        return request_input_timeline(*primitive, port, *position);
+        auto ready = request_input_timeline(primitive, port, *position);
+        if (!ready) return ready;
+        auto const index = *input_timelines[primitive][port];
+        binding.neutral_value = requests.timeline_requests[index].neutral_value;
+        binding.fallback_value = binding.neutral_value;
+        return {};
     }
 
     /// Reserve separate target storage for sparse coverage and its fallback.
     std::expected<void, std::string> request_sparse_input_timelines()
     {
-        for (auto const& connection : connections.sample_connections) {
-            auto requested = request_sparse_input_timeline(connection);
+        for (auto const& target : prepared.sparse_inputs) {
+            auto requested = request_sparse_input_timeline(target);
             if (!requested) return requested;
         }
         return {};
     }
 
-    /// Bind immutable inputs when a settled module-input stage supplies them.
+    /// Bind each prepared immutable stage output at its consumer's position.
     std::expected<void, std::string> plan_settled_stage_inputs()
     {
         requests.settled_stage_connections.resize(
             connections.sample_connections.size());
-        for (auto const& target : validated_targets) {
-            auto result = plan_settled_stage_input(target);
+        for (auto const& source : prepared.settled_stage_inputs) {
+            auto result = publish_settled_stage_input(source);
             if (!result) return result;
         }
         return {};
     }
 
-    /// Select an identity route reading one disconnected module-input stage.
-    /// @param connection Normalized route that supplies a concrete input.
-    std::optional<std::size_t>
-    settled_stage(SampleConnectionPlan const& connection)
-    {
-        using Access = PlannedDestinationAccess;
-        auto const& timings = connection.source_channel_timings;
-        if (connection.destination_access != Access::sequential
-            || !is_entirely_realtime_delivery(connection)
-            || !connection.projection_contributions.empty()
-            || !connection.routed_contributions.empty()
-            || !connection.transform.empty()
-            || connection.detach || timings.empty()
-            || connection.source_type != connection.target_type) return std::nullopt;
-        auto const bundle = timings.front().source.bundle;
-        if (!identity_stage_source(connection, bundle)) return std::nullopt;
-        auto const stage = inventory.primitive(bundle);
-        if (!stage) return std::nullopt;
-        auto const& impl = analysis.primitives[*stage].implementation;
-        if (!impl->resolved_module_input) return std::nullopt;
-        return has_connection(*stage, 0) ? std::nullopt : stage;
-    }
-
-    /// Require source channels to be one stage's exact identity layout.
-    /// @param connection The normalized source channels in target order.
-    /// @param bundle The stage expected to supply every channel.
-    static bool identity_stage_source(SampleConnectionPlan const& connection,
-        NodeBundleHandle bundle)
-    {
-        auto const& timings = connection.source_channel_timings;
-        for (std::size_t index = 0; index < timings.size(); ++index) {
-            auto const& timing = timings[index];
-            auto const& source = timing.source;
-            auto const identity = source.bundle == bundle
-                && source.channel == index && !timing.detach;
-            if (!identity) return false;
-        }
-        return true;
-    }
-
-    /// Produce the stage's immutable default or settled knob value.
-    /// @param stage Disconnected module-input primitive.
-    /// @param input The stage's input binding and any registered control.
-    std::expected<std::optional<std::vector<std::byte>>, std::string>
-    settled_stage_value(
-        std::size_t stage, PrimitiveSampleInputBindingPlan const& input)
-    {
-        using Init = iv::details::SequentialInputInitialization;
-        auto value = initialized_input_value(stage, 0, Init::disconnected);
-        if (!value) return std::unexpected(std::move(value.error()));
-        if (!input.manual_control) return std::move(*value);
-        auto const& control = requests.manual_controls[*input.manual_control];
-        if (control.configured.dynamic) return std::nullopt;
-        if (!control.participates) return std::move(*value);
-        if (value->size() != sizeof(Sample)) return std::nullopt;
-        auto const& settled = control.configured.settled_value;
-        std::memcpy(value->data(), &settled, sizeof(Sample));
-        return std::move(*value);
-    }
-
-    /// Publish a constant binding while keeping the stage's timeline live.
-    /// @param target The consumer and its matching connection index.
-    /// @param connection Supplies the declared destination layout.
-    /// @param binding The consumer's solved geometry and pace.
-    /// @param value Exact immutable bytes the consumer will read.
+    /// Capture the execution position of a consumer of a settled stage.
+    /// @param source Prepared target index and shared immutable value.
     std::expected<void, std::string> publish_settled_stage_input(
-        ValidatedSampleTargetBinding const& target,
-        SampleConnectionPlan const& connection,
-        PrimitiveSampleInputBindingPlan const& binding,
-        std::vector<std::byte> value)
+        SettledSampleStageInput source)
     {
+        auto const& target = validated_targets[source.target_index];
         auto const& consumer = analysis.primitives[target.target_primitive];
-        auto position = execution_position_for_bundle(consumer.bundle.node_bundle);
+        auto const bundle = consumer.bundle.node_bundle;
+        auto position = execution_position_for_bundle(bundle);
         if (!position) return std::unexpected(std::move(position.error()));
-        auto const id = connection.target_port;
-        auto const config = graph.node_bundles.resolve_sample_input(id).config;
+        auto const& ports = prepared.primitives[target.target_primitive];
+        auto const& value = ports.inputs[target.target_port].value;
+        auto const layout = target.target_layout;
         requests.disconnected_inputs.push_back({
             .primitive = target.target_primitive,
-            .port = target.target_port,
-            .layout = config.channel_layout,
+            .port = target.target_port, .layout = layout,
         });
         requests.constant_input_requests.push_back({
-            .channel_layout = config.channel_layout,
-            .geometry = binding.geometry,
-            .absolute_pace_exponent = binding.absolute_pace_exponent,
-            .default_value = std::move(value),
+            .channel_layout = layout,
+            .geometry = value.geometry,
+            .absolute_pace_exponent = value.absolute_pace_exponent,
+            .default_value = prepared.settled_stage_values[source.value_index],
             .execution_position = *position,
         });
         requests.settled_stage_connections[target.connection_index] = true;
         return {};
-    }
-
-    /// Find and publish a safe immutable view of a settled stage's output.
-    /// @param target Concrete consumer and resolved route index.
-    std::expected<void, std::string> plan_settled_stage_input(
-        ValidatedSampleTargetBinding const& target)
-    {
-        auto const& route = connections.sample_connections[target.connection_index];
-        auto const stage = settled_stage(route);
-        if (!stage) return {};
-        auto const& input = requests.primitives[*stage].inputs[0];
-        auto const& ports = requests.primitives[target.target_primitive];
-        auto const& binding = ports.inputs[target.target_port];
-        if (input.geometry != binding.geometry) return {};
-        auto value = settled_stage_value(*stage, input);
-        if (!value) return std::unexpected(std::move(value.error()));
-        if (!*value) return {};
-        return publish_settled_stage_input(
-            target, route, binding, std::move(**value));
     }
 
     /// Set the final layout and access of connected and disconnected inputs.
@@ -34631,6 +35424,7 @@ std::expected<std::size_t, std::string> reserve_contiguous_input_scratch(
 
 /// Allocate and bind Continuous storage for one schedule and cost trial.
 /// @param connections Owns both unpartitioned and realtime-only routes.
+/// @param facts Detach identities and operation counts reused in trials.
 /// @param scopes Shared lifetimes of the trial's ready groups and SCCs.
 /// @param block_size Maximum project samples in one callback root.
 /// @param requests Owns requested constants, sinks, and input timelines.
@@ -34639,13 +35433,15 @@ std::expected<std::size_t, std::string> reserve_contiguous_input_scratch(
 /// decision.
 /// @param operations Optional destination for step-local operation flags.
 std::expected<ContinuousStorageTrial, std::string> plan_sample_storage_trial(
-    SampleStorageConnections connections, TickRegionStorageScopes const& scopes,
+    SampleStorageConnections connections,
+    ContinuousStorageFacts const& facts,
+    TickRegionStorageScopes const& scopes,
     std::size_t block_size, PreparedSamplePorts const& prepared,
     ContinuousPortRequests const& requests,
     RealtimeStorageChoices const& choices, BatchOperationSteps operations = {})
 {
     auto storage = select_sample_storage(
-        connections, scopes, block_size, requests.sink_requests,
+        connections, facts, scopes, block_size, requests.sink_requests,
         requests.constant_input_requests, choices, requests.timeline_requests,
         prepared.constant_producer_requests, operations);
     if (!storage) return std::unexpected(std::move(storage.error()));
@@ -37130,17 +37926,16 @@ private:
         EventInputPortId target, EventTypeId type, std::size_t capacity)
     {
         auto const port = event_endpoint_port(target);
-        auto identity = input_timeline_migration_identity(
-            connections.realtime_port_states, port,
-            "graphjit.event.input_timeline");
+        auto identity = inventory.timeline_identities.get(port);
         if (!identity) return std::unexpected(std::move(identity.error()));
-        if (!identity->empty()) {
-            *identity += ":type=" + std::to_string(static_cast<unsigned>(type))
+        std::string name(*identity);
+        if (!name.empty()) {
+            name += ":type=" + std::to_string(static_cast<unsigned>(type))
                 + ":capacity=" + std::to_string(capacity);
         }
         auto const groups = connections.event_producer_groups.size();
         return append_representation(
-            groups, type, capacity, false, true, std::move(*identity), true);
+            groups, type, capacity, false, true, std::move(name), true);
     }
 
     /// Share a persistent history ring with a slot-fed or mixed Event input.
@@ -39746,6 +40541,7 @@ struct RealtimePortStorageRequest {
     std::size_t block_size;
     GraphAnalysis const& analysis;
     SampleStorageConnections const& connections;
+    ContinuousStorageFacts const& continuous;
     TickRegionStorageScopes const& scopes;
     RealtimePortInventory const& inventory;
     PreparedSamplePorts const& sample_ports;
@@ -39767,16 +40563,14 @@ std::expected<std::size_t, std::string> align_up_checked(
     std::size_t value,
     std::size_t alignment)
 {
+    if (auto offset = checked_align_up(value, alignment)) return *offset;
     if (!std::has_single_bit(alignment)) {
         return std::unexpected(
             "GraphJit transient arena alignment must "
             "be a non-zero power of two");
     }
-    if (!count_sum_fits(value, alignment - 1)) {
-        return std::unexpected(
-            "GraphJit transient arena alignment overflows size_t");
-    }
-    return (value + alignment - 1) & ~(alignment - 1);
+    return std::unexpected(
+        "GraphJit transient arena alignment overflows size_t");
 }
 
 /// Compute the end of a byte allocation without wrapping the arena offset.
@@ -40029,6 +40823,93 @@ struct RealtimeStorageTrial {
     RootStackBufferPlan root_stack;
 };
 
+// The first layout and the pressure search share the same preparation.
+struct EventTrialPreparation {
+    PreparedEventBindings bindings;
+    RealtimeStorageChoiceTrace choices;
+    bool reusable;
+};
+
+struct EventStorageRetry {
+    std::optional<EventTrialPreparation> prepared;
+    RealtimeStorageChoiceTrace choices;
+};
+
+/// Find whether physical placement makes storage choices beyond preparation.
+/// @param prepared Event sequences and producer-group bindings.
+bool has_deferred_event_choices(PreparedEventBindings const& prepared)
+{
+    if (!prepared.requirements.feedback.empty()) return true;
+    auto const specified = [](auto const& representation) {
+        return representation.has_value();
+    };
+    auto const& groups = prepared.plan.producer_group_representations;
+    return std::ranges::any_of(groups, specified);
+}
+
+/// Prepare Event bindings and record the choices needed to reuse them.
+/// @param request Supplies the graph and order-independent port facts.
+/// @param schedule Event callback positions for this Tick order.
+/// @param model Selects the initial Event storage alternatives.
+std::expected<EventTrialPreparation, std::string> prepare_event_trial_bindings(
+    RealtimePortStorageRequest const& request,
+    EventScheduleFacts const& schedule, RealtimeStorageCostModel const& model)
+{
+    RealtimeStorageChoiceTrace choices;
+    auto const& routes = request.connections.analysis;
+    auto prepared = prepare_event_port_bindings(
+        request.graph, request.block_size, request.analysis, routes,
+        {model, &choices}, request.inventory, request.event_ports, schedule);
+    if (!prepared) return std::unexpected(std::move(prepared.error()));
+    auto const reuse = has_deferred_event_choices(*prepared);
+    return EventTrialPreparation{
+        std::move(*prepared), std::move(choices), reuse};
+}
+
+/// Place Event bindings and retain their preparation when it can be reused.
+/// @param retry Owns the current preparation and receives both choice phases.
+/// @param request Supplies the connections and candidate operation flags.
+/// @param schedule Event storage scopes of the current Tick order.
+/// @param model Cost model for placement choices.
+std::expected<EventPortBindingPlan, std::string> place_event_trial(
+    EventStorageRetry& retry, RealtimePortStorageRequest const& request,
+    EventScheduleFacts const& schedule, RealtimeStorageCostModel const& model)
+{
+    auto& prepared = *retry.prepared;
+    auto& bindings = prepared.bindings;
+    auto const reuse = prepared.reusable;
+    auto& choices = retry.choices;
+    choices = reuse ? prepared.choices : std::move(prepared.choices);
+    auto plan = reuse ? bindings.plan : std::move(bindings.plan);
+    auto const& routes = request.connections.analysis;
+    auto placed = realize_event_port_bindings(std::move(plan), bindings,
+        routes, schedule, {model, &choices}, request.operation_steps);
+    if (!reuse) retry.prepared.reset();
+    return placed;
+}
+
+/// Place the initial Event trial and hand off reusable state to stack fitting.
+/// @param request Supplies the graph, resolved ports, and operation flags.
+/// @param schedule Event scopes of the current Tick order.
+/// @param model Initial storage cost weights.
+/// @param retry Receives retained preparation only when fitting can retry.
+std::expected<EventPortBindingPlan, std::string> plan_initial_event_storage(
+    RealtimePortStorageRequest const& request,
+    EventScheduleFacts const& schedule, RealtimeStorageCostModel const& model,
+    EventStorageRetry* retry)
+{
+    if (!retry) {
+        auto const& routes = request.connections.analysis;
+        return plan_event_ports(request.graph, request.block_size,
+            request.analysis, routes, {model}, request.inventory,
+            request.event_ports, schedule, request.operation_steps);
+    }
+    auto prepared = prepare_event_trial_bindings(request, schedule, model);
+    if (!prepared) return std::unexpected(std::move(prepared.error()));
+    retry->prepared = std::move(*prepared);
+    return place_event_trial(*retry, request, schedule, model);
+}
+
 /// Build a complete realtime port storage trial and pack both stack arenas.
 /// @param request Supplies the graph, normalized routes, cost constraints, and
 /// block size.
@@ -40036,26 +40917,25 @@ struct RealtimeStorageTrial {
 /// @param event_schedule Callback positions for Event storage.
 /// @param model Storage cost weights used in this trial.
 /// @param sample_choices Chooses Continuous storage and records its decisions.
-/// @param event_choices Chooses Event storage and records its decisions.
+/// @param event_retry Receives Event preparation and its storage choices.
 std::expected<RealtimeStorageTrial, std::string> plan_realtime_port_storage(
     RealtimePortStorageRequest const& request,
     ContinuousPortRequests const& sample_requests,
     EventScheduleFacts const& event_schedule,
     RealtimeStorageCostModel const& model,
     RealtimeStorageChoiceTrace* sample_choices,
-    RealtimeStorageChoiceTrace* event_choices)
+    EventStorageRetry* event_retry)
 {
     RealtimeStorageChoices const choices{model, sample_choices};
     auto const operations = request.operation_steps;
     auto sample = plan_sample_storage_trial(
-        request.connections, request.scopes, request.block_size,
-        request.sample_ports, sample_requests, choices, operations);
+        request.connections, request.continuous, request.scopes,
+        request.block_size, request.sample_ports, sample_requests,
+        choices, operations);
     if (!sample) return std::unexpected(std::move(sample.error()));
 
-    auto event_ports = plan_event_ports(
-        request.graph, request.block_size, request.analysis, request.connections.analysis,
-        {model, event_choices}, request.inventory, request.event_ports,
-        event_schedule, operations);
+    auto event_ports = plan_initial_event_storage(
+        request, event_schedule, model, event_retry);
     if (!event_ports) return std::unexpected(std::move(event_ports.error()));
 
     auto root_stack = plan_root_stack_buffers(sample->storage, *event_ports);
@@ -40131,12 +41011,6 @@ class RealtimeStackFit {
         std::size_t high;
     };
 
-    struct EventPreparation {
-        PreparedEventBindings bindings;
-        RealtimeStorageChoiceTrace choices;
-        bool reusable;
-    };
-
     RealtimePortStorageRequest const& request_;
     ContinuousPortRequests const& continuous_requests_;
     EventScheduleFacts const& event_schedule_;
@@ -40144,7 +41018,7 @@ class RealtimeStackFit {
     Layout best_{};
     RealtimeStorageCostModel model_;
     RealtimeStorageCostModel best_model_{};
-    std::optional<EventPreparation> events_;
+    EventStorageRetry events_;
 
 public:
     /// Preserve the initial Continuous and Event placement choices for retries.
@@ -40154,24 +41028,25 @@ public:
     /// @param model Requested stack budget and initial storage costs.
     /// @param initial First pair of Continuous and Event placements.
     /// @param continuous_choices Initial cost model decisions for Continuous.
-    /// @param event_choices Initial cost model decisions for Events.
+    /// @param events_retry Initial Event preparation and placement choices.
     RealtimeStackFit(
         RealtimePortStorageRequest const& request,
         ContinuousPortRequests const& continuous,
         EventScheduleFacts const& events, RealtimeStorageCostModel const& model,
         RealtimeStorageTrial initial,
         RealtimeStorageChoiceTrace continuous_choices,
-        RealtimeStorageChoiceTrace event_choices)
+        EventStorageRetry events_retry)
         : request_(request), continuous_requests_(continuous),
           event_schedule_(events),
           current_{
               std::make_shared<SampleTrial>(
                   std::move(initial.sample), std::move(continuous_choices)),
               std::make_shared<EventTrial>(
-                  std::move(initial.event_ports), std::move(event_choices)),
+                  std::move(initial.event_ports),
+                  std::move(events_retry.choices)),
               initial.root_stack,
           },
-          model_(model)
+          model_(model), events_(std::move(events_retry))
     {
     }
 
@@ -40200,8 +41075,9 @@ private:
         trial.reset();
         RealtimeStorageChoiceTrace choices;
         auto planned = plan_sample_storage_trial(
-            request_.connections, request_.scopes, request_.block_size,
-            request_.sample_ports, continuous_requests_, {model_, &choices});
+            request_.connections, request_.continuous, request_.scopes,
+            request_.block_size, request_.sample_ports, continuous_requests_,
+            {model_, &choices});
         if (!planned) return Error(std::move(planned.error()));
         trial = std::make_shared<SampleTrial>(
             std::move(*planned), std::move(choices));
@@ -40211,33 +41087,15 @@ private:
     /// Prepare Event bindings only when their early storage choices change.
     Result<void> prepare_event_bindings()
     {
-        if (events_ && preserves_storage_choices(events_->choices, model_))
+        auto& current = events_.prepared;
+        if (current && preserves_storage_choices(current->choices, model_))
             return {};
-        events_.reset();
-        RealtimeStorageChoiceTrace choices;
-        auto const& connections = request_.connections.analysis;
-        auto prepared = prepare_event_port_bindings(
-            request_.graph, request_.block_size, request_.analysis,
-            connections, {model_, &choices}, request_.inventory,
-            request_.event_ports, event_schedule_);
+        current.reset();
+        auto prepared = prepare_event_trial_bindings(
+            request_, event_schedule_, model_);
         if (!prepared) return Error(std::move(prepared.error()));
-        auto const reusable = has_deferred_event_choices(*prepared);
-        events_ = EventPreparation{
-            std::move(*prepared), std::move(choices), reusable};
+        current = std::move(*prepared);
         return {};
-    }
-
-    /// Find whether materializing the Event layout makes additional choices.
-    /// @param prepared Initial Event routes, bindings and storage constraints.
-    static bool
-    has_deferred_event_choices(PreparedEventBindings const& prepared)
-    {
-        if (!prepared.requirements.feedback.empty()) return true;
-        auto const specified = [](auto const& representation) {
-            return representation.has_value();
-        };
-        auto const& groups = prepared.plan.producer_group_representations;
-        return std::ranges::any_of(groups, specified);
     }
 
     /// Materialize the selected Event layout, retaining reusable preparation.
@@ -40245,19 +41103,11 @@ private:
     {
         auto ready = prepare_event_bindings();
         if (!ready) return ready;
-        auto& preparation = *events_;
-        auto& prepared = preparation.bindings;
-        auto const reuse = preparation.reusable;
-        auto choices = reuse ? preparation.choices : std::move(preparation.choices);
-        auto binding = reuse ? prepared.plan : std::move(prepared.plan);
-        auto const& connections = request_.connections.analysis;
-        auto plan = realize_event_port_bindings(
-            std::move(binding), prepared, connections, event_schedule_,
-            {model_, &choices});
-        if (!reuse) events_.reset();
+        auto const& schedule = event_schedule_;
+        auto plan = place_event_trial(events_, request_, schedule, model_);
         if (!plan) return Error(std::move(plan.error()));
         current_.event = std::make_shared<EventTrial>(
-            std::move(*plan), std::move(choices));
+            std::move(*plan), std::move(events_.choices));
         return {};
     }
 
@@ -40377,18 +41227,18 @@ private:
 /// @param cost_model Initial costs and immutable configured stack budget.
 /// @param initial Layout that exceeded the root stack budget.
 /// @param sample_choices Decisions made for the initial Continuous layout.
-/// @param event_choices Decisions made for the initial Event layout.
+/// @param event_retry Initial Event preparation and placement choices.
 std::expected<RealtimeStorageTrial, std::string> fit_realtime_stack(
     RealtimePortStorageRequest const& request,
     ContinuousPortRequests const& sample_requests,
     EventScheduleFacts const& event_schedule,
     RealtimeStorageCostModel const& cost_model, RealtimeStorageTrial initial,
     RealtimeStorageChoiceTrace sample_choices,
-    RealtimeStorageChoiceTrace event_choices)
+    EventStorageRetry event_retry)
 {
     RealtimeStackFit fit(
         request, sample_requests, event_schedule, cost_model, std::move(initial),
-        std::move(sample_choices), std::move(event_choices));
+        std::move(sample_choices), std::move(event_retry));
     return fit.build();
 }
 
@@ -40797,16 +41647,21 @@ public:
         : ports(bindings), execution(scheduled), addresses(address_mode)
     {}
 
-    /// Check an eligible group's storage and acyclic operation boundaries.
-    /// @param group Ready group that passed callback and capture admission.
-    /// @param flags Projected from candidate port bindings.
-    /// Empty when rechecking a cutover with already populated operation lists.
-    Result admits(ExecutionReadyGroupPlan const& group,
-        std::span<std::uint8_t const> flags = {}) const
+    /// Check a cutover group after its port operations have been emitted.
+    /// @param group Ready group inherited from the steady root.
+    Result admits(ExecutionReadyGroupPlan const& group) const
+    {
+        if (!group.cyclic_regions.empty()) return admits_storage(group);
+        auto const permitted = admits_acyclic_operations(group);
+        if (!permitted || !*permitted) return permitted;
+        return admits_storage(group);
+    }
+
+    /// Check packed bindings after the candidate passes operation admission.
+    /// @param group Ready group whose lanes must use compatible storage.
+    Result admits_storage(ExecutionReadyGroupPlan const& group) const
     {
         if (!group.cyclic_regions.empty()) return admits_cyclic(group);
-        auto const permitted = admits_acyclic_operations(group, flags);
-        if (!permitted || !*permitted) return permitted;
         return admits_phase(group.primitive_steps);
     }
 
@@ -40817,18 +41672,12 @@ private:
 
     /// Require every acyclic lane to run without individual port operations.
     /// @param group Ready frontier whose lanes must run in one callback.
-    /// @param flags Projected flags, or empty to read cutover lists.
-    Result admits_acyclic_operations(ExecutionReadyGroupPlan const& group,
-        std::span<std::uint8_t const> flags) const
+    Result admits_acyclic_operations(ExecutionReadyGroupPlan const& group) const
     {
         auto const& steps = execution.primitive_steps;
         for (auto const index : group.primitive_steps) {
-            auto const in_bounds = index < steps.size()
-                && (flags.empty() || index < flags.size());
-            if (!in_bounds) return Error(missing_step);
-            auto const has_operations = flags.empty()
-                ? steps[index].has_port_operations() : flags[index] != 0;
-            if (has_operations) return false;
+            if (index >= steps.size()) return Error(missing_step);
+            if (steps[index].has_port_operations()) return false;
         }
         return true;
     }
@@ -41582,6 +42431,44 @@ private:
     }
 };
 
+/// Index each working Event representation's retained backing once.
+/// @param events Accepted Event storage after alias and carry selection.
+std::expected<std::vector<std::optional<std::size_t>>, std::string>
+index_retained_event_sequences(EventPortBindingPlan const& events)
+{
+    auto const& ports = events.ports;
+    std::vector<std::optional<std::size_t>> retained(ports.size());
+    for (std::size_t index = 0; index < ports.size(); ++index) {
+        if (ports[index].persistent) retained[index] = index;
+    }
+    constexpr auto invalid_carry =
+        "GraphJit event port state has an invalid compact carry backing";
+    constexpr auto multiple_carries =
+        "GraphJit event port state has more than one retained backing";
+    for (auto const& carry : events.carry_operations) {
+        auto const working = carry.working_representation;
+        auto const backing = carry.persistent_representation;
+        auto const exists = working < ports.size() && backing < ports.size();
+        if (!exists) return std::unexpected(invalid_carry);
+        auto const& port = ports[backing];
+        auto const compact = port.persistent && !port.persistent_ring;
+        if (!compact) return std::unexpected(invalid_carry);
+        if (retained[working]) return std::unexpected(multiple_carries);
+        retained[working] = backing;
+    }
+    return retained;
+}
+
+/// Index the materialization producers of each callback-facing Event sequence.
+/// @param ports Owns the accepted materialization records until realization.
+EventMaterializers index_event_materializers(EventPortBindingPlan const& ports)
+{
+    EventMaterializers by_target;
+    for (auto const& operation : ports.materializations)
+        by_target[operation.target_representation].add(operation);
+    return by_target;
+}
+
 class NodeStorageDeclarations {
     using LayoutResult = std::expected<void, std::string>;
     using LayoutError = std::unexpected<std::string>;
@@ -41613,6 +42500,9 @@ public:
         if (analysis.empty) {
             return DeclarationPlan{.node_layout = std::move(layout_builder).build()};
         }
+        auto retained = index_retained_event_sequences(event_ports);
+        if (!retained) return std::unexpected(std::move(retained.error()));
+        retained_events = std::move(*retained);
         auto ready = declare_authored_nodes();
         if (!ready) return std::unexpected(std::move(ready.error()));
         ready = declare_coverage_histories();
@@ -41639,6 +42529,7 @@ private:
     SamplePortBindingPlan& sample_ports;
     EventPortBindingPlan& event_ports;
     NodeLayoutBuilder layout_builder;
+    std::vector<std::optional<std::size_t>> retained_events{};
     std::vector<LiveTickCoverageHistoryPlan> live_histories{};
     std::vector<std::optional<PrimitiveActivityPlan>> primitive_activity{};
     std::vector<std::size_t> activity_storage_sizes{};
@@ -41809,11 +42700,7 @@ private:
     /// @param storage Callback storage chosen for this Event output.
     std::string const& event_coverage_identity(std::size_t storage) const
     {
-        auto const& operations = event_ports.carry_operations;
-        auto const carry = std::ranges::find(
-            operations, storage, &EventCarryPlan::working_representation);
-        auto const retained = carry == operations.end()
-            ? storage : carry->persistent_representation;
+        auto const retained = retained_events[storage].value_or(storage);
         return event_ports.ports[retained].migration_identity;
     }
 
@@ -42835,6 +43722,8 @@ private:
             .primitive_activity = std::move(primitive_activity),
             .activity_frontiers = std::move(activity_frontiers),
             .live_coverage_histories = std::move(live_histories),
+            .retained_event_sequences = std::move(retained_events),
+            .event_materializers = index_event_materializers(event_ports),
         };
         ready = bind_live_state_offsets(plan);
         if (!ready) return std::unexpected(std::move(ready.error()));
@@ -42972,20 +43861,6 @@ private:
         std::size_t latency;
     };
 
-    template<class Operation>
-    struct OperationByTarget {
-        Operation const* first = nullptr;
-        bool multiple = false;
-
-        /// Record the first producer and whether the target is ambiguous.
-        /// @param operation Another operation claiming this target storage.
-        void add(Operation const& operation)
-        {
-            if (first) multiple = true;
-            else first = &operation;
-        }
-    };
-
     std::map<std::int32_t, std::size_t> clock_offsets;
     PortMap<std::size_t> source_latencies;
     std::map<std::size_t, std::optional<ProducerIdentity>> producer_identities;
@@ -43025,16 +43900,6 @@ private:
             if (timeline.writer.kind == Writer::producer_home) continue;
             copied_feedback.insert(timeline.timeline_representation);
         }
-    }
-
-    /// Check that a relative byte interval fits finalized storage.
-    /// @param offset First byte, including an empty window at the end.
-    /// @param size Length of that interval in bytes.
-    /// @param total Capacity of node storage or the callback arena.
-    static bool
-    contains_bytes(std::size_t offset, std::size_t size, std::size_t total)
-    {
-        return offset <= total && size <= total - offset;
     }
 
     /// Find the stable producer behind a canonical channel. A resolved
@@ -43088,7 +43953,7 @@ private:
         auto const cursor = clock_offsets.find(pace);
         auto const bytes = declarations.node_layout.storage_size;
         if (cursor == clock_offsets.end()
-            || !contains_bytes(cursor->second, sizeof(std::uint64_t), bytes))
+            || !byte_extent_fits(bytes, cursor->second, sizeof(std::uint64_t)))
             return Error(
                 "GraphJit sample port-state representation "
                 "lost its Sequential pace cursor");
@@ -43163,7 +44028,7 @@ private:
         auto const bytes = declarations.node_layout.storage_size;
         if (entry.representation_index != index
             || entry.channel_layout != view.channel_layout
-            || !contains_bytes(entry.storage_offset, entry.size_bytes, bytes))
+            || !byte_extent_fits(bytes, entry.storage_offset, entry.size_bytes))
             return Error("GraphJit sample port-state persistent allocation "
                 "disagrees with finalized NodeStorage");
         return bind_persistent_storage_view(std::move(view), entry, allocation);
@@ -43183,8 +44048,9 @@ private:
                 "lost its transient allocation");
         auto const& entry = storage.transient_allocations[slot];
         auto const offset = entry.region_relative_offset;
-        if (entry.representation_index != index
-            || !contains_bytes(offset, entry.size_bytes, storage.transient_arena_size))
+        auto const fits = byte_extent_fits(
+            storage.transient_arena_size, offset, entry.size_bytes);
+        if (entry.representation_index != index || !fits)
             return Error("GraphJit sample port-state callback allocation "
                 "lies outside its arena");
         view.storage = PhysicalStorage::callback_transient;
@@ -43388,11 +44254,12 @@ private:
         auto const port = requirement.configured_port.port_index;
         auto const& input = sample_ports.primitives[primitive].inputs[port];
         auto const* implementation = analysis.primitives[primitive].implementation;
-        using Initialization = iv::details::SequentialInputInitialization;
-        auto neutral = initialized_sequential_input_value(
-            implementation, port, input.geometry, Initialization::neutral);
+        using Init = SequentialInputInitialization;
+        auto const id = requirement.configured_port;
+        auto neutral = inventory.input_values.get(
+            id, implementation, input.geometry, Init::neutral);
         if (!neutral) return Error(std::move(neutral.error()));
-        state.neutral_value = std::move(*neutral);
+        state.neutral_value.assign(neutral->begin(), neutral->end());
         auto const& operands = sample_input_state_channels(input);
         if (&operands == &input.channels) return {};
         auto location = operand_channel(operands, *requirement.channel);
@@ -43818,8 +44685,9 @@ private:
     {
         auto const size = declarations.node_layout.storage_size;
         auto const offset = port.storage_offset;
+        auto const fits = byte_extent_fits(size, offset, port.size_bytes);
         if (port.transient_allocation != no_event_transient_allocation
-            || offset > size || port.size_bytes > size - offset) {
+            || !fits) {
             return std::unexpected("GraphJit persistent event port state "
                 "disagrees with finalized NodeStorage");
         }
@@ -43846,8 +44714,8 @@ private:
         auto const& selected = placements[allocation];
         auto const offset = selected.region_relative_offset;
         auto const size = event_ports.transient_arena_size;
-        if (selected.representation_index != index || offset > size
-            || selected.size_bytes > size - offset
+        auto const fits = byte_extent_fits(size, offset, selected.size_bytes);
+        if (selected.representation_index != index || !fits
             || selected.size_bytes != port.size_bytes
             || selected.alignment != port.alignment) {
             return std::unexpected(
@@ -43908,56 +44776,30 @@ private:
             index_realtime_event_deliveries(route);
     }
 
-    /// Resolve a working Event representation to persistent backing.
+    /// Look up validated retained backing for a working Event sequence.
     /// @param index Sequence read by the Tick callback.
     StateResult<std::optional<std::size_t>>
-    retained_representation(std::size_t index)
+    retained_representation(std::size_t index) const
     {
-        if (index >= event_ports.ports.size())
+        auto const& retained = declarations.retained_event_sequences;
+        if (index >= retained.size())
             return StateError(
                 "GraphJit event port state lost its working representation");
-        if (event_ports.ports[index].persistent) return std::optional{index};
-        std::optional<std::size_t> retained;
-        for (auto const& carry : event_ports.carry_operations) {
-            if (carry.working_representation != index) continue;
-            constexpr auto multiple_carries =
-                "GraphJit event port state has more than one compact carry";
-            if (retained) return StateError(multiple_carries);
-            auto const target = carry.persistent_representation;
-            constexpr auto invalid_carry_target =
-                "GraphJit event port state has an invalid "
-                "compact carry backing";
-            auto const invalid = !is_compact_event_storage(target);
-            if (invalid) return StateError(invalid_carry_target);
-            retained = target;
-        }
-        return retained;
-    }
-
-    /// A compact carry is persistent storage with a separate working sequence.
-    /// @param index Representation chosen for compact carry.
-    bool is_compact_event_storage(std::size_t index) const
-    {
-        auto const& ports = event_ports.ports;
-        if (index >= ports.size()) return false;
-        return ports[index].persistent && !ports[index].persistent_ring;
+        return retained[index];
     }
 
     /// Find the conversion writing an Event representation.
     /// @param index Target representation to look up.
     StateResult<EventMaterializationPlan const*> materialization_for_target(
-        std::size_t index)
+        std::size_t index) const
     {
-        EventMaterializationPlan const* selected = nullptr;
-        for (auto const& conversion : event_ports.materializations) {
-            if (conversion.target_representation != index) continue;
-            constexpr auto multiple_materializations =
-                "GraphJit event port state has more than "
-                "one materialization producer";
-            if (selected) return StateError(multiple_materializations);
-            selected = &conversion;
-        }
-        return selected;
+        auto const& materializers = declarations.event_materializers;
+        auto const found = materializers.find(index);
+        if (found == materializers.end()) return nullptr;
+        if (found->second.multiple)
+            return StateError("GraphJit event port state has more than "
+                "one materialization producer");
+        return found->second.first;
     }
 
     /// Resolve one producer identity once for all receiving Event inputs.
@@ -44253,23 +45095,22 @@ void bind_fresh_continuous_views(SampleRealtimePortStateRealization& state,
         bind_fresh_continuous_view(term.storage, fresh);
 }
 
-/// Declare the fresh value once where every owner of a region agrees on it.
-/// Each view of that region uses the same bytes on first activation or cutover.
+/// Declare an initializer once where every owner of a region agrees on it.
 /// @param layout Owns the persistent regions receiving the initializer.
 /// @param storage Owns the matching Continuous allocation records.
-/// @param requirements Identify the semantic inputs needing fresh values.
+/// @param values Chosen initializer bytes keyed by physical region.
 /// @param realizations Receives the initializer in its physical views.
+/// @param transfers Target views needed if cutover starts with no predecessor.
 std::expected<void, std::string> declare_fresh_sample_storage_values(
     NodeLayout& layout, SampleStoragePlan& storage,
-    RealtimePortStateRequirements const& requirements,
-    RealtimePortStateRealizations& realizations)
+    std::span<FreshSampleStorageValue const> values,
+    RealtimePortStateRealizations& realizations,
+    std::span<SampleRealtimePortStateTransfer> transfers)
 {
-    auto fresh = plan_fresh_sample_storage_values(requirements, realizations);
-    if (!fresh) return std::unexpected(std::move(fresh.error()));
-    if (fresh->empty()) return {};
+    if (values.empty()) return {};
     FreshContinuousInitializers by_offset;
-    by_offset.reserve(fresh->size());
-    for (auto const& region : *fresh) {
+    by_offset.reserve(values.size());
+    for (auto const& region : values) {
         auto const offset = region.node_storage_offset;
         auto declared = declare_sample_fresh_storage_value(
             layout, storage, offset, region.value);
@@ -44278,7 +45119,37 @@ std::expected<void, std::string> declare_fresh_sample_storage_values(
     }
     for (auto& state : realizations.sample_states)
         bind_fresh_continuous_views(state, by_offset);
+    // Every transfer targeting an initialized region already agrees on its
+    // fresh value. Attach the same initializer to its physical view.
+    for (auto& transfer : transfers)
+        bind_fresh_continuous_view(transfer.target_storage, by_offset);
     return {};
+}
+
+/// Install Continuous initializers and retain the data needed by cutover.
+/// @param input Indicates whether lowering needs fresh or inherited windows.
+/// @param requirements Identifies semantic inputs that need fresh history.
+/// @param realizations Continuous views receiving the chosen initializers.
+/// @param declarations Owns the NodeStorage layout receiving initializers.
+/// @param storage Contains Continuous allocation records for those regions.
+std::expected<PreparedContinuousCutover, std::string>
+prepare_steady_continuous_state(LoweringInput const& input,
+    RealtimePortStateRequirements const& requirements,
+    RealtimePortStateRealizations& realizations, DeclarationPlan& declarations,
+    SampleStoragePlan& storage)
+{
+    auto prepared = prepare_fresh_continuous(requirements, realizations);
+    if (!prepared) return std::unexpected(std::move(prepared.error()));
+    auto const* transition = input.transition;
+    auto const from_empty = transition && transition->from_empty_graph;
+    auto const copies = std::span{prepared->transfers.sample_transfers};
+    auto installed = declare_fresh_sample_storage_values(
+        declarations.node_layout, storage, prepared->values, realizations,
+        from_empty ? copies : copies.first(0));
+    if (!installed) return std::unexpected(std::move(installed.error()));
+    if (!transition) return std::monostate{};
+    if (from_empty) return std::move(prepared->transfers);
+    return std::move(prepared->successor);
 }
 
 namespace {
@@ -44357,10 +45228,22 @@ class PackageImportPlanner {
     using Error = std::unexpected<std::string>;
     using FieldGroup = std::span<CallbackImportField const>;
     using Abi = CallbackImportAbi;
+    using SymbolIndex = std::unordered_set<std::string_view>;
 
     struct RevisionInput {
         std::size_t package_index;
         bool duplicate = false;
+    };
+
+    struct PackageSlot {
+        std::optional<std::size_t> group;
+        SymbolIndex callbacks;
+        SymbolIndex globals;
+    };
+
+    struct CallbackImports {
+        std::vector<CallbackImportPlan>& ordered;
+        SymbolIndex& symbols;
     };
 
 public:
@@ -44387,9 +45270,15 @@ public:
             auto result = import_primitive(primitive);
             if (!result) return Error(std::move(result.error()));
         }
+        plan.relocations.reserve(input.config_relocations.size());
         for (auto const& relocation : input.config_relocations) {
             auto result = import_relocation(relocation);
             if (!result) return Error(std::move(result.error()));
+            auto const* global = relocation.retained_global;
+            auto const symbol = global ? std::string_view(global->symbol)
+                                       : std::string_view{};
+            plan.relocations.push_back({
+                relocation.node_bundle, *relocation.relocation, symbol});
         }
         return std::move(plan);
     }
@@ -44398,7 +45287,8 @@ private:
     LoweringInput const& input;
     BackgroundEvaluationPlan const& background;
     PackageImportPlan plan;
-    std::vector<std::optional<std::size_t>> groups;
+    std::vector<PackageSlot> groups;
+    SymbolIndex compiler_symbols;
     std::map<PackageCode const*, std::size_t> package_inputs;
     std::map<PackageRevision const*, RevisionInput> revision_inputs;
 
@@ -44421,7 +45311,7 @@ private:
     /// @param index Package code index whose imports are being collected
     PackageImportGroup& group(std::size_t index)
     {
-        auto& selected = groups[index];
+        auto& selected = groups[index].group;
         if (!selected) {
             selected = plan.packages.size();
             plan.packages.push_back(PackageImportGroup{.package_index = index});
@@ -44431,17 +45321,16 @@ private:
 
     /// Name the import and its calling convention once per symbol.
     /// Keep the first role when callbacks share a name within a package.
-    /// @param callbacks Destination import list in first-use order
+    /// @param imports Destination list and index of provider-owned names.
     /// @param symbol Exact package or host symbol selected by the
     /// implementation
     /// @param role Diagnostic name of the callback's purpose
     /// @param abi C ABI used when declaring the import
-    static void add_callback(std::vector<CallbackImportPlan>& callbacks,
+    static void add_callback(CallbackImports imports,
         std::string const& symbol, char const* role, Abi abi)
     {
-        auto const found =
-            std::ranges::find(callbacks, symbol, &CallbackImportPlan::symbol);
-        if (found == callbacks.end()) callbacks.push_back({symbol, role, abi});
+        if (imports.symbols.insert(symbol).second)
+            imports.ordered.push_back({symbol, role, abi});
     }
 
     /// Record one callback family and its optional batch companion.
@@ -44454,7 +45343,7 @@ private:
     /// @param intrinsic Whether the operations are already provided by the host
     static void import_fields(PrimitiveCallbackPlan& destination,
         NodeImplementation const& implementation, FieldGroup fields,
-        std::vector<CallbackImportPlan>& imports, bool intrinsic = false)
+        CallbackImports imports, bool intrinsic = false)
     {
         for (auto const& field : fields) {
             auto const& symbol = implementation.*field.provider;
@@ -44474,9 +45363,10 @@ private:
     {
         destination.resolves_module_input =
             implementation.resolved_module_input.has_value();
+        CallbackImports const imports{
+            plan.compiler_callbacks, compiler_symbols};
         for (auto fields : intrinsic_imports)
-            import_fields(destination, implementation, fields,
-                plan.compiler_callbacks, true);
+            import_fields(destination, implementation, fields, imports, true);
     }
 
     /// A Tick callback selects its batch companion together with Skip when
@@ -44485,12 +45375,11 @@ private:
     /// @param destination Receives Tick and Sequential type operations
     /// @param implementation Supplies pinned package symbols
     /// @param skippable Requests skip callbacks when dormancy is enabled
-    /// @param package Import group for the node's exact package revision
+    /// @param imports Import list and index for the node's package revision.
     static void import_sequential_callbacks(PrimitiveCallbackPlan& destination,
         NodeImplementation const& implementation, bool skippable,
-        PackageImportGroup& package)
+        CallbackImports imports)
     {
-        auto& imports = package.callbacks;
         auto const has_tick = !implementation.tick_block.empty();
         if (has_tick)
             import_fields(destination, implementation, tick_imports, imports);
@@ -44528,9 +45417,9 @@ private:
     /// A reverse callback is used only when it must request input data.
     /// @param destination Receives propagation and Tock symbols
     /// @param implementation Supplies the node's package callback addresses
-    /// @param package Collects the symbols in the accepted package
+    /// @param imports Collects the symbols in the accepted package.
     Result import_background_callbacks(PrimitiveCallbackPlan& destination,
-        NodeImplementation const& implementation, PackageImportGroup& package)
+        NodeImplementation const& implementation, CallbackImports imports)
     {
         auto const bundle = destination.bundle;
         auto const& lookup = background.bundle_to_background_node;
@@ -44542,7 +45431,6 @@ private:
         auto const& node = background.nodes[index];
         if (auto valid = validate_background_callbacks(implementation, node); !valid)
             return valid;
-        auto& imports = package.callbacks;
         if (node.authored_tock_execution)
             import_fields(destination, implementation, tock_imports, imports);
         if (node.authored_forward_coverage)
@@ -44566,9 +45454,13 @@ private:
         auto const found = package_inputs.find(implementation.package);
         if (found == package_inputs.end())
             return Error("resolved package code is not a GraphJit lowering input");
-        auto& package = group(found->second);
-        import_sequential_callbacks(destination, implementation, skippable, package);
-        return import_background_callbacks(destination, implementation, package);
+        auto const index = found->second;
+        CallbackImports const imports{group(index).callbacks,
+            groups[index].callbacks};
+        import_sequential_callbacks(destination, implementation, skippable,
+            imports);
+        return import_background_callbacks(destination, implementation,
+            imports);
     }
 
     /// Record the declared callback names for one concrete primitive. Its
@@ -44637,9 +45529,8 @@ private:
             return Error("configuration relocation retained global "
                          "disagrees with the accepted revision");
         auto& retained = group(*package_index).retained_globals;
-        auto const found =
-            std::ranges::find(retained, global->symbol, &RetainedGlobalImportPlan::symbol);
-        if (found == retained.end())
+        auto& symbols = groups[*package_index].globals;
+        if (symbols.insert(global->symbol).second)
             retained.push_back({global->symbol, global->size, global->alignment});
         return {};
     }
@@ -44708,8 +45599,7 @@ class NodeConfigurationPlanner {
     RealtimePortInventory const& inventory_;
     TickRegionTopology const& topology_;
     PackageImportPlan const& imports_;
-    std::unordered_map<std::string_view, RetainedGlobalImportPlan const*> globals_;
-    std::vector<std::vector<ConfigRelocation const*>> relocations_;
+    std::vector<std::vector<ImportedConfigRelocation const*>> relocations_;
     bool unmatched_relocation_ = false;
 
 public:
@@ -44719,7 +45609,7 @@ public:
     /// @param analysis Primitive inventory in callback layout order.
     /// @param inventory Maps configured handles to the primitive array.
     /// @param topology Supplies each execution region's feedback latency.
-    /// @param imports Symbols of retained data owned by imported packages.
+    /// @param imports Checked pointer fields and their exact imported symbols.
     NodeConfigurationPlanner(LoweringInput const& input,
         GraphAnalysis const& analysis, RealtimePortInventory const& inventory,
         TickRegionTopology const& topology, PackageImportPlan const& imports)
@@ -44733,8 +45623,6 @@ public:
     {
         if (analysis_.empty) return plan_empty_graph();
         index_relocations();
-        for (auto const& package : imports_.packages)
-            index_retained_globals(package.retained_globals);
         ConfigurationPlan result;
         auto const count = analysis_.primitives.size();
         result.nodes.reserve(count);
@@ -44753,53 +45641,22 @@ private:
     /// Reject pointer relocation records when no primitive can own them.
     Result<ConfigurationPlan> plan_empty_graph() const
     {
-        if (!input_.config_relocations.empty())
+        if (!imports_.relocations.empty())
             return Error(
                 "empty GraphJit graph unexpectedly contains configuration relocations");
         return ConfigurationPlan{};
     }
 
-    /// Index each retained symbol at its first matching package definition.
-    /// @param globals Import records belonging to one pinned package revision.
-    void index_retained_globals(
-        std::span<RetainedGlobalImportPlan const> globals)
-    {
-        for (auto const& global : globals)
-            globals_.try_emplace(global.symbol, &global);
-    }
-
     /// Group relocations by their owning primitive without reordering them.
     void index_relocations()
     {
-        if (input_.config_relocations.empty()) return;
+        if (imports_.relocations.empty()) return;
         relocations_.resize(analysis_.primitives.size());
-        for (auto const& relocation : input_.config_relocations) {
-            auto const primitive = inventory_.primitive(relocation.node_bundle);
+        for (auto const& relocation : imports_.relocations) {
+            auto const primitive = inventory_.primitive(relocation.bundle);
             unmatched_relocation_ |= !primitive;
-            auto const registered = primitive && relocation.relocation;
-            if (registered) relocations_[*primitive].push_back(&relocation);
+            if (primitive) relocations_[*primitive].push_back(&relocation);
         }
-    }
-
-    /// Translate a package pointer index into the already accepted symbol.
-    /// @param relocation Configured pointer with its pinned native global.
-    Result<std::string> imported_global_symbol(
-        ConfigRelocation const& relocation) const
-    {
-        if (!relocation.relocation->retained_global_index) return std::string{};
-        auto const* retained = relocation.retained_global;
-        if (!retained)
-            return Error(
-                "non-null configuration relocation lost its retained package global");
-        auto const symbol = globals_.find(retained->symbol);
-        if (symbol == globals_.end())
-            return Error(
-                "configuration relocation has no planned retained-global import");
-        auto const& global = *symbol->second;
-        if (relocation.relocation->addend >= global.size)
-            return Error(
-                "configuration relocation addend lies outside retained package global");
-        return global.symbol;
     }
 
     /// Return the node's simultaneous feedback latency, if it has a region.
@@ -44827,18 +45684,17 @@ private:
 
     /// Validate one pointer relocation and erase its native address bytes.
     /// @param node Configuration plan whose bytes and relocations are updated.
-    /// @param source Authored pointer metadata and pinned external data.
-    Result<> append_relocation(
-        NodeConfigurationPlan& node, ConfigRelocation const& source) const
+    /// @param source Checked import or immutable data for this pointer field.
+    static Result<> append_relocation(
+        NodeConfigurationPlan& node, ImportedConfigRelocation const& source)
     {
-        auto const& relocation = *source.relocation;
+        auto const& relocation = source.field;
         auto const offset = relocation.byte_offset;
         auto const size = node.bytes.size();
         if (offset > size || sizeof(void*) > size - offset)
             return Error("configuration relocation lies outside planned node bytes");
-        auto symbol = imported_global_symbol(source);
-        if (!symbol) return Error(std::move(symbol.error()));
-        auto const explicit_null = symbol->empty() && !relocation.immutable_data;
+        auto const explicit_null =
+            source.symbol.empty() && !relocation.immutable_data;
         if (explicit_null && relocation.addend != 0)
             return Error(
                 "explicit-null configuration relocation has a non-zero addend");
@@ -44846,7 +45702,7 @@ private:
         node.relocations.push_back({
             .byte_offset = offset,
             .addend = relocation.addend,
-            .retained_global_symbol = std::move(*symbol),
+            .retained_global_symbol = std::string(source.symbol),
             .immutable_data = relocation.immutable_data,
         });
         return {};
@@ -44916,7 +45772,7 @@ struct TickExecutionSchedule {
     ExecutionPlan plan{};
     std::vector<std::optional<std::size_t>> region_indices;
     std::vector<std::optional<std::size_t>> configuration_steps;
-    std::vector<std::optional<std::size_t>> step_regions{};
+    std::vector<ExecutionRegionPlan> regions{};
 };
 
 class TickScheduleLowering {
@@ -44950,7 +45806,7 @@ public:
                 "GraphJit lowering lost a primitive callback import plan");
         }
         plan.primitive_steps.reserve(analysis.primitives.size());
-        plan.regions.reserve(topology.regions.size());
+        schedule.regions.reserve(topology.regions.size());
         auto ready = register_execution_regions();
         if (!ready) return std::unexpected(std::move(ready.error()));
         ready = register_ready_groups();
@@ -44981,7 +45837,7 @@ private:
             auto const invalid = region_index >= topology.regions.size();
             if (invalid) return std::unexpected(invalid_region_index);
             auto const& source_region = topology.regions[region_index];
-            auto const execution_region_index = plan.regions.size();
+            auto const execution_region_index = schedule.regions.size();
             ExecutionRegionPlan region{
                 .cyclic = source_region.cyclic,
                 .maximum_block_size = source_region.maximum_block_size,
@@ -44989,7 +45845,7 @@ private:
             };
             if (source_region.execution_order.empty()) continue;
             schedule.region_indices[region_index] = execution_region_index;
-            plan.regions.push_back(std::move(region));
+            schedule.regions.push_back(std::move(region));
         }
         return {};
     }
@@ -45016,12 +45872,12 @@ private:
         }
         auto const& primitive = analysis.primitives[*index];
         plan.primitive_steps.push_back({
-            .bundle = bundle, .configuration_index = *index, .storage_index = *index,
+            .bundle = bundle, .configuration_index = *index,
+            .storage_index = *index, .region = execution_region,
             .maximum_block_size = primitive.bundle.maximum_block_size,
         });
-        plan.regions[execution_region].primitive_steps.push_back(step);
+        schedule.regions[execution_region].primitive_steps.push_back(step);
         schedule.configuration_steps[*index] = step;
-        schedule.step_regions.emplace_back(execution_region);
         return step;
     }
 
@@ -45138,14 +45994,14 @@ private:
     /// Check that every executing primitive appears in exactly one ready group.
     std::expected<void, std::string> validate_execution_inventory()
     {
-        for (auto const& region : plan.regions) {
+        for (auto const& region : schedule.regions) {
             constexpr auto empty_cyclic_region =
                 "GraphJit cyclic execution region contains "
                 "no executable primitive";
             auto const empty = region.cyclic && region.primitive_steps.empty();
             if (empty) return std::unexpected(empty_cyclic_region);
         }
-        if (plan.ready_groups.empty() && !plan.regions.empty()) {
+        if (plan.ready_groups.empty() && !schedule.regions.empty()) {
             return std::unexpected(
                 "GraphJit connection schedule lost its ready-frontier groups");
         }
@@ -45192,7 +46048,7 @@ public:
 private:
     SamplePortBindingPlan const& sample_ports;
     EventPortBindingPlan const& event_ports;
-    TickExecutionSchedule const& schedule;
+    TickExecutionSchedule& schedule;
     ExecutionPlan& plan;
 
     template<class Operation>
@@ -45229,11 +46085,11 @@ private:
             return OperationError(
                 "GraphJit sample carry operation "
                 "references a missing cyclic region");
-        auto& region = plan.regions[*scope];
+        auto& region = schedule.regions[*scope];
         auto const restore = carry.restore_execution_position;
         auto const commit = carry.commit_execution_position;
-        if (!region.cyclic || schedule.step_regions[restore] != scope
-            || schedule.step_regions[commit] != scope)
+        if (!region.cyclic || plan.primitive_steps[restore].region != *scope
+            || plan.primitive_steps[commit].region != *scope)
             return OperationError(
                 "GraphJit sample carry operation "
                 "has an inconsistent cyclic scope");
@@ -45366,7 +46222,7 @@ private:
             return OperationError(
                 "GraphJit event operation references an invalid region scope");
         }
-        auto& region = plan.regions[*index];
+        auto& region = schedule.regions[*index];
         auto& operations = scope.phase == EventOperationPhase::before
             ? region.event_operations_before : region.event_operations_after;
         operations.push_back(operation);
@@ -45526,7 +46382,7 @@ private:
         constexpr auto acyclic_operations =
             "GraphJit acyclic execution region unexpectedly "
             "owns region-scoped operations";
-        for (auto& region : plan.regions) {
+        for (auto& region : schedule.regions) {
             order_operations(region.event_operations_before);
             order_operations(region.event_operations_after);
             auto const needs_slices = !region.sample_carry_restores_before.empty()
@@ -45675,7 +46531,8 @@ class RealtimeExecutionAdmission {
     using Error = std::unexpected<std::string>;
 
     struct PortFacts {
-        std::vector<SampleConnectionPlan> routes;
+        PreparedSampleStorageRoutes routes;
+        ContinuousStorageFacts continuous;
         PreparedSamplePorts sample;
         EventPortFacts event;
     };
@@ -45722,6 +46579,7 @@ public:
             auto candidate = try_candidate(*facts);
             if (!candidate) return Error(std::move(candidate.error()));
             if (!*candidate) continue;
+            publish_coverage(facts->sample, (**candidate).ports.sample_ports);
             return AdmittedRealtimeExecution{
                 std::move(**candidate), std::move(order)};
         }
@@ -45741,12 +46599,40 @@ private:
     TickRegionTopology const& topology;
     static constexpr auto no_batch = std::numeric_limits<std::size_t>::max();
 
+    /// Move one primitive's coverage into its admitted callback bindings.
+    /// @param facts Owns the route projections shared across attempts.
+    /// @param bindings Inputs in the same primitive port order.
+    static void publish_input_coverage(
+        PrimitiveSamplePortFacts& facts, PrimitiveSamplePortPlan& bindings)
+    {
+        for (std::size_t index = 0; index < facts.inputs.size(); ++index) {
+            auto& coverage = facts.inputs[index].coverage;
+            auto& input = bindings.inputs[index];
+            input.coverage_projections = std::move(coverage.complete);
+            input.realtime_coverage_projections = std::move(coverage.realtime);
+            input.background_coverage_projections =
+                std::move(coverage.background);
+        }
+    }
+
+    /// Publish the route projections once, after admitting a Tick order.
+    /// @param facts Owns the prepared coverage for all primitives.
+    /// @param sample Receives the coverage used by declaration and emission.
+    static void publish_coverage(
+        PreparedSamplePorts& facts, SamplePortBindingPlan& sample)
+    {
+        for (std::size_t index = 0; index < facts.primitives.size(); ++index)
+            publish_input_coverage(facts.primitives[index],
+                sample.primitives[index]);
+    }
+
     /// Retrieve the connection and port facts shared by every trial.
     /// @param static_values Settled values of callback-elided Sample outputs.
     Result<PortFacts>
     prepare_facts(std::span<std::optional<Sample> const> static_values)
     {
-        auto routes = prepare_sample_storage_connections(analysis, connections, inventory);
+        auto routes = prepare_sample_storage_connections(
+            analysis, connections, inventory);
         if (!routes) return Error(std::move(routes.error()));
         auto sample = prepare_sample_ports(
             graph, analysis, connections, realization, inventory, static_values);
@@ -45754,7 +46640,12 @@ private:
         auto event = prepare_event_ports(
             graph, block_size, analysis, connections, realization, inventory);
         if (!event) return Error(std::move(event.error()));
-        return PortFacts{std::move(*routes), std::move(*sample), std::move(*event)};
+        auto const selected = routes->view(connections);
+        ContinuousStorageFacts continuous(connections, selected);
+        return PortFacts{
+            std::move(*routes), std::move(continuous), std::move(*sample),
+            std::move(*event),
+        };
     }
 
     /// Update the candidate Tick order after reducing its batch classes.
@@ -45799,8 +46690,8 @@ private:
         return std::nullopt;
     }
 
-    /// Build storage for the current schedule, applying stack pressure only
-    /// after declining the wider lifetimes of a native batch candidate.
+    /// Build storage, split batches with step-local operations, then check
+    /// the stack budget. Apply pressure to storage on a scalar schedule.
     /// @param storage Stable and candidate-specific storage facts.
     /// @param sample_requests Inputs and scratch requirements in this order.
     /// @param event_schedule Event callback scopes in the same order.
@@ -45810,16 +46701,24 @@ private:
         EventScheduleFacts const& event_schedule)
     {
         RealtimeStorageChoiceTrace sample_choices;
-        RealtimeStorageChoiceTrace event_choices;
+        EventStorageRetry event;
         auto const limit = cost_model.stack_budget_bytes;
         auto const limited = limit != std::numeric_limits<std::size_t>::max();
-        auto trial = plan_realtime_port_storage(storage, sample_requests, event_schedule,
-            cost_model, limited ? &sample_choices : nullptr, limited ? &event_choices : nullptr);
+        auto const batched = limited && has_batch_order();
+        auto const fit = limited && !batched;
+        auto trial = plan_realtime_port_storage(
+            storage, sample_requests, event_schedule, cost_model,
+            fit ? &sample_choices : nullptr, fit ? &event : nullptr);
         if (!trial) return Error(std::move(trial.error()));
+        auto const flags = storage.operation_steps.flags;
+        auto admitted = admit_operation_free_batches(flags);
+        if (!admitted) return Error(std::move(admitted.error()));
+        if (!*admitted) return std::nullopt;
         if (trial->root_stack.size_bytes <= limit) return std::move(*trial);
-        if (has_batch_order()) return retry_scalar_schedule();
-        auto fitted = fit_realtime_stack(storage, sample_requests, event_schedule,
-            cost_model, std::move(*trial), std::move(sample_choices), std::move(event_choices));
+        if (batched) return retry_scalar_schedule();
+        auto fitted = fit_realtime_stack(
+            storage, sample_requests, event_schedule, cost_model,
+            std::move(*trial), std::move(sample_choices), std::move(event));
         if (!fitted) return Error(std::move(fitted.error()));
         return std::move(*fitted);
     }
@@ -45862,31 +46761,59 @@ private:
         return {};
     }
 
-    /// Build order-dependent requests and return the bound port plans.
-    /// An empty plan means scalar ordering has replaced an over-budget batch.
+    /// Build order-dependent requests and bind only eligible port plans.
+    /// An empty plan means the candidate has been rescheduled.
     /// @param facts Stable port facts shared by every candidate order.
     /// @param operations Receives flags for operations that prevent batching.
     Result<std::optional<RealtimePortPlans>> plan_candidate_ports(
         PortFacts const& facts, BatchOperationSteps operations)
     {
         plan_producer_live_intervals(connections, order);
-        auto requests = prepare_sample_port_requests(
-            graph, block_size, analysis, connections, order, realization, inventory, facts.sample);
+        auto requests = prepare_sample_port_requests(graph, block_size,
+            analysis, connections, order, realization, inventory, facts.sample);
         if (!requests) return Error(std::move(requests.error()));
         auto scopes = prepare_tick_region_storage_scopes(topology, order);
         if (!scopes) return Error(std::move(scopes.error()));
         auto events = prepare_event_schedule(analysis, topology, order, *scopes);
         if (!events) return Error(std::move(events.error()));
-        SampleStorageConnections const routes{connections, facts.routes, order};
+        auto const selected = facts.routes.view(connections);
+        SampleStorageConnections const routes{connections, selected, order};
         RealtimePortStorageRequest const storage{
-            graph, block_size, analysis, routes, *scopes, inventory,
-            facts.sample, facts.event, operations};
+            graph, block_size, analysis, routes, facts.continuous, *scopes,
+            inventory, facts.sample, facts.event, operations};
         auto trial = select_storage(storage, *requests, *events);
         if (!trial) return Error(std::move(trial.error()));
         if (!*trial) return std::nullopt;
-        auto bound = bind_candidate_ports(facts, std::move(*requests), std::move(**trial));
+        auto bound = bind_candidate_ports(facts, std::move(*requests),
+            std::move(**trial));
         if (!bound) return Error(std::move(bound.error()));
         return std::move(*bound);
+    }
+
+    /// Reschedule all acyclic batches that need individual port operations.
+    /// @param flags Marks callback positions with separately scheduled work.
+    Result<bool> admit_operation_free_batches(
+        std::span<std::uint8_t const> flags)
+    {
+        if (flags.empty()) return true;
+        std::vector<NodeBundleHandle> rejected;
+        auto const has_operations = [&](std::size_t index) {
+            auto const bundle = topology.regions[index].execution_order.front();
+            auto const position = order.bundle_execution_position[bundle];
+            auto const valid = position && *position < flags.size();
+            IV_ASSERT(valid, "batch lost its Tick position");
+            return flags[*position] != 0;
+        };
+        for (auto const& group : order.ready_groups) {
+            if (group.size() < 2) continue;
+            if (topology.regions[group.front()].cyclic) continue;
+            if (!std::ranges::any_of(group, has_operations)) continue;
+            append_rejected_batch_members(rejected, topology, group);
+        }
+        if (rejected.empty()) return true;
+        auto rescheduled = reschedule_without(rejected);
+        if (!rescheduled) return Error(std::move(rescheduled.error()));
+        return false;
     }
 
     /// Record which primitive bundles must fall back to scalar execution.
@@ -45900,39 +46827,23 @@ private:
             rejected.push_back(execution.primitive_steps[index].bundle);
     }
 
-    /// Record the scheduled primitives of an incompatible ready group.
-    /// @param group Ready group that cannot safely invoke a native batch.
-    /// @param execution Candidate primitive and region schedules.
-    /// @param rejected Receives bundle ids to remove before the next trial.
-    static void reject_group(detail::ExecutionReadyGroupPlan const& group,
-        ExecutionPlan const& execution, std::vector<NodeBundleHandle>& rejected)
-    {
-        if (group.cyclic_regions.empty()) {
-            reject_steps(group.primitive_steps, execution, rejected);
-            return;
-        }
-        for (auto region : group.cyclic_regions)
-            reject_steps(execution.regions[region].primitive_steps, execution, rejected);
-    }
-
-    /// Find ready groups whose storage or operation scopes require splitting.
+    /// Find ready groups whose packed storage requires splitting.
     /// @param ports Candidate bindings and packed stack addresses.
     /// @param execution Schedule that passed callback and capture admission.
-    /// @param operations Marks the callbacks that need port operations.
     Result<std::vector<NodeBundleHandle>> reject_storage_batches(
-        RealtimePortPlans const& ports, ExecutionPlan const& execution,
-        std::span<std::uint8_t const> operations)
+        RealtimePortPlans const& ports, ExecutionPlan const& execution)
     {
         NativeBatchAdmission admission{
             ports, execution, BatchStorageAddresses::allocation_indices};
         std::vector<NodeBundleHandle> rejected;
         for (auto const& group : execution.ready_groups) {
-            auto const width = group.cyclic_regions.empty()
-                ? group.primitive_steps.size() : group.cyclic_regions.size();
+            auto const& steps = group.primitive_steps;
+            auto const& cyclic = group.cyclic_regions;
+            auto const width = cyclic.empty() ? steps.size() : cyclic.size();
             if (width < 2) continue;
-            auto compatible = admission.admits(group, operations);
+            auto compatible = admission.admits_storage(group);
             if (!compatible) return Error(std::move(compatible.error()));
-            if (!*compatible) reject_group(group, execution, rejected);
+            if (!*compatible) reject_steps(steps, execution, rejected);
         }
         return rejected;
     }
@@ -45950,20 +46861,24 @@ private:
     /// Check the final callback schedule against its concrete port binding.
     /// Return an empty plan when incompatible native groups require a retry.
     /// @param ports Complete candidate storage accepted by the budget.
-    /// @param operations Step-local operation flags from storage planning.
     Result<std::optional<RealtimeRootLowering>> admit_candidate(
-        RealtimePortPlans ports, std::span<std::uint8_t const> operations)
+        RealtimePortPlans ports)
     {
         auto schedule = TickScheduleLowering(analysis, topology, order,
             imports, ports.sample_ports, inventory).build();
         if (!schedule) return Error(std::move(schedule.error()));
         auto const& plan = schedule->plan;
-        auto rejected = reject_storage_batches(ports, plan, operations);
+        auto rejected = reject_storage_batches(ports, plan);
         if (!rejected) return Error(std::move(rejected.error()));
         if (!rejected->empty()) return retry_without(*rejected);
         auto emitted = analysis.empty
             ? Result<>{} : TickOperationLowering(ports, *schedule).emit();
         if (!emitted) return Error(std::move(emitted.error()));
+        if (!schedule->regions.empty()) {
+            schedule->plan.region_storage =
+                std::make_shared<std::vector<ExecutionRegionPlan> const>(
+                    std::move(schedule->regions));
+        }
         return RealtimeRootLowering{
             .ports = std::move(ports), .execution = std::move(schedule->plan)};
     }
@@ -45991,7 +46906,7 @@ private:
         auto ports = plan_candidate_ports(facts, {operations});
         if (!ports) return Error(std::move(ports.error()));
         if (!*ports) return std::nullopt;
-        return admit_candidate(std::move(**ports), operations);
+        return admit_candidate(std::move(**ports));
     }
 };
 
@@ -46121,53 +47036,7 @@ std::expected<StaticTickOutputs, std::string> plan_static_tick_outputs(
     return result;
 }
 
-/// Compare one direction and kind of solved port across two callbacks.
-/// @param count Number of ports of that kind and direction on each bundle.
-/// @param ports Realized ports indexed by bundle and then port index.
-/// @param left Bundle handle of the first callback.
-/// @param right Bundle handle of the second callback.
-/// @param lookup Reads the solved port given its bundle handle and port index.
-bool equivalent_callback_ports(
-    std::size_t count, ResolvedPortRealization const& ports,
-    NodeBundleHandle left, NodeBundleHandle right, auto lookup)
-{
-    for (std::size_t port = 0; port < count; ++port) {
-        if ((ports.*lookup)(left, port) != (ports.*lookup)(right, port)) return false;
-    }
-    return true;
-}
-
-/// Compare solved Continuous and Event ports for a pair of batch candidates.
-/// @param graph Configured graph containing each bundle's port schema.
-/// @param ports Solved callback-facing layout, rates, and port properties.
-/// @param left Handle of the candidate bundle.
-/// @param right Handle of a representative of an existing callback class.
-bool equivalent_callback_port_realizations(
-    ConfiguredGraph const& graph, ResolvedPortRealization const& ports,
-    NodeBundleHandle left, NodeBundleHandle right)
-{
-    auto const& first = graph.node_bundles.bundle(left);
-    auto const& second = graph.node_bundles.bundle(right);
-    if (first.sample_input_count() != second.sample_input_count()) return false;
-    if (first.sample_output_count() != second.sample_output_count()) return false;
-    if (first.event_input_count() != second.event_input_count()) return false;
-    if (first.event_output_count() != second.event_output_count()) return false;
-    if (ports.execution_rate(left) != ports.execution_rate(right)) return false;
-    // Compare count realized ports using lookup for the port kind and
-    // direction.
-    /// Compare the realized fields of ports selected by the typed lookup.
-    /// @param lookup Selects a stream kind and direction in the solved ports.
-    /// @param count Number of corresponding ports on each bundle.
-    auto const same_ports = [&](auto lookup, std::size_t count) {
-        return equivalent_callback_ports(count, ports, left, right, lookup);
-    };
-    using SolvedPorts = ResolvedPortRealization;
-    return same_ports(&SolvedPorts::input, first.sample_input_count())
-        && same_ports(&SolvedPorts::output, first.sample_output_count())
-        && same_ports(&SolvedPorts::event_input, first.event_input_count())
-        && same_ports(&SolvedPorts::event_output, first.event_output_count());
-}
-
+// Provider and execution properties that must agree before comparing ports.
 struct CallbackFamily {
     NodeCodeKey code;
     std::uintptr_t revision;
@@ -46190,6 +47059,26 @@ CallbackFamily callback_family(PrimitiveAnalysis const& primitive)
     return {impl.code_key, revision, impl.provider_version, tick, max_block};
 }
 
+struct CallbackClassKey {
+    CallbackFamily family;
+    NodeBundleHandle bundle;
+};
+
+struct CallbackClassLess {
+    ResolvedPortRealization const& ports;
+
+    /// Order keys by callback family and then by the exact solved ports.
+    /// @param left First callback and its resolved bundle handle.
+    /// @param right Second callback and its resolved bundle handle.
+    bool operator()(CallbackClassKey const& left,
+                    CallbackClassKey const& right) const
+    {
+        auto const family = left.family <=> right.family;
+        if (family != 0) return family < 0;
+        return ports.compare_callback_contracts(left.bundle, right.bundle) < 0;
+    }
+};
+
 /// Assign equal class indices to implementations with matching callback
 /// contracts.
 /// @param graph Configured bundles, including those without a callback.
@@ -46204,60 +47093,42 @@ std::vector<std::size_t> classify_callbacks(
 {
     constexpr auto unclassified = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> classes(graph.node_bundles.size(), unclassified);
-    std::map<CallbackFamily, std::vector<NodeBundleHandle>> families;
-    std::size_t next_class = 0;
+    using Classes = std::map<CallbackClassKey, std::size_t, CallbackClassLess>;
+    Classes index(CallbackClassLess{ports});
     for (auto const& primitive : primitives) {
         auto const bundle = primitive.bundle.node_bundle;
-        auto& family = families[callback_family(primitive)];
-        auto const match = std::ranges::find_if(family, [&](auto representative) {
-            return equivalent_callback_port_realizations(
-                graph, ports, bundle, representative);
-        });
-        auto const first = match == family.end();
-        classes[bundle] = first ? next_class++ : classes[*match];
-        if (first) family.push_back(bundle);
+        auto const key = CallbackClassKey{callback_family(primitive), bundle};
+        auto const entry = index.try_emplace(key, index.size());
+        classes[bundle] = entry.first->second;
     }
     return classes;
 }
 
-/// Compare all Sequential input paces against the first Sequential port.
-/// @param graph Configured graph that supplies each input's access mode.
+/// Check one direction's Sequential ports against the shared Tick pace.
+/// @param graph Configured graph that supplies each port's access mode.
 /// @param ports Realized paces for this graph.
 /// @param bundle Pointwise Tick node to check.
+/// @param direction Which configured ports to inspect.
 /// @param pace Exponent established by the first Sequential port, if any.
-bool compatible_pointwise_input_paces(
+bool compatible_pointwise_paces(
     ConfiguredGraph const& graph, ResolvedPortRealization const& ports,
-    NodeBundleHandle bundle, std::optional<std::int32_t>& pace)
+    NodeBundleHandle bundle, PortDirection direction,
+    std::optional<std::int32_t>& pace)
 {
     auto const& bundles = graph.node_bundles;
-    auto const count = bundles.bundle(bundle).sample_input_count();
+    auto const& node = bundles.bundle(bundle);
+    auto const reads = direction == PortDirection::input;
+    auto const count = reads ? node.sample_input_count()
+        : node.sample_output_count();
     for (std::size_t port = 0; port < count; ++port) {
-        NodeBundlePortId const input{bundle, PortKind::sample, port};
-        auto const config = bundles.resolve_sample_input(input).config;
-        if (!is_sequential(config)) continue;
-        auto const exponent = ports.input(bundle, port).absolute_pace.exponent();
-        if (pace && *pace != exponent) return false;
-        pace = exponent;
-    }
-    return true;
-}
-
-/// Compare all Sequential output paces against the first Sequential port.
-/// @param graph Configured graph that supplies each output's access mode.
-/// @param ports Realized paces for this graph.
-/// @param bundle Pointwise Tick node to check.
-/// @param pace Exponent established by the first Sequential port, if any.
-bool compatible_pointwise_output_paces(
-    ConfiguredGraph const& graph, ResolvedPortRealization const& ports,
-    NodeBundleHandle bundle, std::optional<std::int32_t>& pace)
-{
-    auto const& bundles = graph.node_bundles;
-    auto const count = bundles.bundle(bundle).sample_output_count();
-    for (std::size_t port = 0; port < count; ++port) {
-        NodeBundlePortId const output{bundle, PortKind::sample, port};
-        auto const config = bundles.resolve_sample_output(output).config;
-        if (!is_sequential_output(config)) continue;
-        auto const exponent = ports.output(bundle, port).absolute_pace.exponent();
+        NodeBundlePortId const id{bundle, PortKind::sample, port};
+        auto const sequential = reads
+            ? is_sequential(bundles.resolve_sample_input(id).config)
+            : is_sequential_output(bundles.resolve_sample_output(id).config);
+        if (!sequential) continue;
+        auto const& resolved = reads ? ports.input(bundle, port)
+            : ports.output(bundle, port);
+        auto const exponent = resolved.absolute_pace.exponent();
         if (pace && *pace != exponent) return false;
         pace = exponent;
     }
@@ -46273,8 +47144,9 @@ std::expected<void, std::string> validate_pointwise_pace(
     NodeBundleHandle bundle)
 {
     std::optional<std::int32_t> pace;
-    if (!compatible_pointwise_input_paces(graph, ports, bundle, pace)
-        || !compatible_pointwise_output_paces(graph, ports, bundle, pace)) {
+    using enum PortDirection;
+    if (!compatible_pointwise_paces(graph, ports, bundle, input, pace)
+        || !compatible_pointwise_paces(graph, ports, bundle, output, pace)) {
         return std::unexpected(
             "pointwise tick() node resolves incompatible continuous-port paces");
     }
@@ -46395,7 +47267,7 @@ std::expected<SteadyGraphSchedule, std::string> schedule_steady_graph(
     auto topology = ConnectionTopology::build(
         input.graph, ports, block_size, classes, input.configured_bundles,
         input.bundle_migration_identities, input.feedback_connections,
-        input.event_routes);
+        input.event_routes, input.sample_routes);
     if (!topology) return std::unexpected(std::move(topology.error()));
     auto imports = plan_package_imports(
         input, facts.analysis, topology->background_topology());
@@ -46459,6 +47331,7 @@ std::expected<DeclarationPlan, std::string> declare_steady_node_storage(
 struct DeclaredSteadyPortState {
     RealtimePortStateRealizations realizations;
     RealtimeTransitionBindings cutover;
+    PreparedContinuousCutover continuous_cutover;
 };
 
 /// Record where each semantic port state resides in the accepted layout.
@@ -46482,16 +47355,17 @@ std::expected<DeclaredSteadyPortState, std::string> declare_steady_port_state(
         input.graph, analysis, inventory, connections, declarations, continuous,
         composition);
     if (!realizations) return std::unexpected(std::move(realizations.error()));
+    auto cutover = prepare_steady_continuous_state(input,
+        connections.realtime_port_states, *realizations, declarations,
+        continuous.storage);
+    if (!cutover) return std::unexpected(std::move(cutover.error()));
     auto events = plan_event_realtime_port_state_realizations(
         input.graph, inventory, connections, declarations, tick.event_ports);
     if (!events) return std::unexpected(std::move(events.error()));
     realizations->event_states = std::move(events->states);
     bindings.event_retained_regions = std::move(events->retained_regions);
-    auto fresh = declare_fresh_sample_storage_values(
-        declarations.node_layout, continuous.storage,
-        connections.realtime_port_states, *realizations);
-    if (!fresh) return std::unexpected(std::move(fresh.error()));
-    return DeclaredSteadyPortState{std::move(*realizations), std::move(bindings)};
+    return DeclaredSteadyPortState{
+        std::move(*realizations), std::move(bindings), std::move(*cutover)};
 }
 
 /// Assemble the accepted steady layout after storage and configuration checks.
@@ -46525,6 +47399,7 @@ SteadyLoweringPlan assemble_steady_lowering_plan(
             .realtime = std::move(realtime),
         },
         .node_layout = std::move(declarations.node_layout),
+        .continuous_cutover = std::move(state.continuous_cutover),
     };
 }
 
@@ -46611,10 +47486,6 @@ struct BackgroundCallByteOffsets {
     std::size_t replay_regions_size = 0;
     std::size_t replay_storage = 0;
     std::size_t prepare_replay_region = 0;
-};
-
-struct EmittedNodeConfiguration {
-    llvm::GlobalVariable* node_config = nullptr;
 };
 
 /// Describe the ABI offsets used by the emitted background root.
@@ -46910,23 +47781,43 @@ immutable_node_configuration_global(llvm::Module& module,
     return RelocatedNodeConfiguration(module, node).emit();
 }
 
-/// Emit verified relocatable node-configuration globals for the module.
-/// @param output_module LLVM module receiving the globals and retained symbols.
-/// @param plan Owns captured configurations, byte extents and relocations.
-std::expected<std::vector<EmittedNodeConfiguration>, std::string>
-emit_node_configurations(
-    detail::ConfigurationPlan const& plan, llvm::Module& output_module)
-{
-    std::vector<EmittedNodeConfiguration> emitted;
-    emitted.reserve(plan.nodes.size());
-    for (auto const& node : plan.nodes) {
-        auto node_config = immutable_node_configuration_global(output_module, node);
-        if (!node_config) return std::unexpected(std::move(node_config.error()));
-        emitted.push_back(EmittedNodeConfiguration{.node_config = *node_config});
-    }
-    return emitted;
-}
+class BackgroundConfigurationGlobals {
+    llvm::Module& module_;
+    detail::ConfigurationPlan const& plan_;
+    std::vector<llvm::GlobalVariable*> globals_;
 
+public:
+    /// Share emitted configuration globals across all background roots.
+    /// @param module Destination of the LLVM constants.
+    /// @param plan Validated configuration bytes and relocations.
+    BackgroundConfigurationGlobals(llvm::Module& module,
+        detail::ConfigurationPlan const& plan)
+        : module_(module), plan_(plan)
+    {}
+
+    /// Count the configurations a background callback can reference.
+    std::size_t size() const noexcept { return plan_.nodes.size(); }
+
+    /// Get the global already requested by an emitted callback.
+    /// @param primitive Index of the callback in the configuration inventory.
+    llvm::GlobalVariable* operator[](std::size_t primitive) const noexcept
+    {
+        return globals_[primitive];
+    }
+
+    /// Emit the configuration on its first use by a native background call.
+    /// @param primitive Validated configuration index.
+    std::expected<void, std::string> require(std::size_t primitive)
+    {
+        if (globals_.empty()) globals_.resize(size());
+        if (globals_[primitive]) return {};
+        auto global = immutable_node_configuration_global(
+            module_, plan_.nodes[primitive]);
+        if (!global) return std::unexpected(std::move(global.error()));
+        globals_[primitive] = *global;
+        return {};
+    }
+};
 
 /// Emit a byte-address calculation inside one LLVM frame or configuration.
 /// @param builder LLVM insertion point for the generated instruction.
@@ -46979,7 +47870,7 @@ public:
     BackgroundRootEmitter(
         llvm::Module& output, std::string_view symbol,
         detail::LoweringPlan const& lowering,
-        std::span<EmittedNodeConfiguration const> configs,
+        BackgroundConfigurationGlobals& configs,
         BackgroundRootOperation operation)
         : module(output), plan(lowering), configurations(configs),
           phase(operation), context(output.getContext()),
@@ -47005,7 +47896,7 @@ public:
 private:
     llvm::Module& module;
     detail::LoweringPlan const& plan;
-    std::span<EmittedNodeConfiguration const> configurations;
+    BackgroundConfigurationGlobals& configurations;
     BackgroundRootOperation phase;
     llvm::LLVMContext& context;
     llvm::Function* function;
@@ -47218,7 +48109,7 @@ private:
         builder.CreateCall(
             background_operation_type(context),
             imported,
-            {configurations[primitive].node_config,
+            {configurations[primitive],
              byte_offset_pointer(
                  builder, node_frame, context_offset, "background.context")});
     }
@@ -47381,7 +48272,7 @@ private:
         auto* bytes = builder.CreateMul(index, size_constant(abi.lane_size));
         auto* lane = builder.CreateInBoundsGEP(byte_type, batch.lanes, bytes);
         auto* config = byte_offset_pointer(builder, lane, abi.lane_data, "lane.data");
-        builder.CreateStore(configurations[primitive].node_config, config);
+        builder.CreateStore(configurations[primitive], config);
         auto* target = byte_offset_pointer(builder, lane, abi.lane_context, "lane.ctx");
         auto* source = byte_offset_pointer(builder, frame, abi.scalar_context, "node.ctx");
         builder.CreateMemCpy(target, llvm::Align(1), source, llvm::Align(1),
@@ -47468,6 +48359,10 @@ private:
         if (count > std::numeric_limits<std::size_t>::max() / abi.lane_size)
             return std::unexpected(
                 "GraphJit background batch lane storage overflows size_t");
+        for (auto const node : group.candidates) {
+            auto config = configurations.require(node.primitive);
+            if (!config) return std::unexpected(std::move(config.error()));
+        }
         auto const batch = allocate_batch_lanes(count, abi);
         for (auto node : group.candidates) collect_batch_lane(node, batch, abi);
         invoke_batch(callback, batch, abi);
@@ -47507,6 +48402,8 @@ private:
         std::size_t context_offset, std::string_view missing)
     {
         if (callback.empty()) return std::unexpected(std::string{missing});
+        auto config = configurations.require(primitive);
+        if (!config) return config;
         // Invoke this node with the selected package symbol and context.
         emit_when_active(node, activity, [&](llvm::Value* frame) {
             emit_authored(frame, primitive, callback, context_offset);
@@ -47689,7 +48586,7 @@ private:
         set_replay_binding_indices<Input>(inputs, range.begin, "replay.input.begin");
         auto const outputs = load_replay_bindings<Output>(tick, output_offset);
         set_replay_binding_indices<Output>(outputs, range.begin, "replay.output.begin");
-        auto* config = configurations[invocation.primitive].node_config;
+        auto* config = configurations[invocation.primitive];
         auto* type = primitive_block_operation_type(context);
         builder.CreateCall(type, invocation.tick, {config, tick, range.begin, range.extent});
     }
@@ -47791,6 +48688,8 @@ private:
             return std::unexpected(
                 "GraphJit replay program has no imported tick_block callback");
         }
+        auto config = configurations.require(primitive);
+        if (!config) return config;
         ReplayInvocation const invocation{
             primitive, module.getFunction(callbacks.tick_block),
             prepares_replay_range(facts)};
@@ -47869,7 +48768,7 @@ std::expected<llvm::Function*, std::string> define_background_root_operation(
     llvm::Module& module,
     std::string_view symbol,
     detail::LoweringPlan const& plan,
-    std::span<EmittedNodeConfiguration const> configurations,
+    BackgroundConfigurationGlobals& configurations,
     BackgroundRootOperation phase)
 {
     BackgroundRootEmitter emitter(module, symbol, plan, configurations, phase);
@@ -48202,7 +49101,7 @@ void append_ready_group_members(detail::ExecutionPlan const& execution,
         return append_acyclic_ready_members(group, groups);
     for (auto const region : group.cyclic_regions) {
         groups.push_back({
-            .primitive_steps = execution.regions[region].primitive_steps,
+            .primitive_steps = execution.regions()[region].primitive_steps,
             .cyclic_regions = {region},
             .run_ahead = group.run_ahead,
         });
@@ -48225,20 +49124,21 @@ std::expected<bool, std::string> keep_transition_ready_group(
 }
 
 /// Reuse the steady batching wherever its cutover bindings still permit it.
-/// @param plan Initially holds the steady callback schedule and new storage.
+/// @param plan Receives the cutover groups for the newly bound storage.
+/// @param steady_groups Ready groups accepted for steady storage.
 std::expected<void, std::string>
-split_unbatched_ready_groups(detail::RealtimeRootLowering& plan)
+plan_transition_ready_groups(detail::RealtimeRootLowering& plan,
+    std::span<detail::ExecutionReadyGroupPlan const> steady_groups)
 {
     auto& execution = plan.execution;
-    std::vector<detail::ExecutionReadyGroupPlan> groups;
-    groups.reserve(execution.ready_groups.size());
-    for (auto& group : execution.ready_groups) {
+    auto& groups = execution.ready_groups;
+    groups.reserve(steady_groups.size());
+    for (auto const& group : steady_groups) {
         auto keep = keep_transition_ready_group(plan, group);
         if (!keep) return std::unexpected(std::move(keep.error()));
         if (!*keep) append_ready_group_members(execution, group, groups);
-        if (*keep) groups.push_back(std::move(group));
+        if (*keep) groups.push_back(group);
     }
-    execution.ready_groups = std::move(groups);
     return {};
 }
 
@@ -49601,7 +50501,8 @@ public:
           first_suffix_region(suffix_start), transition_realizations(realized),
           event_ports(root.ports.event_ports),
           steps(root.execution.primitive_steps),
-          event_suffixes(storage.node_layout.regions.size() - suffix_start)
+          event_suffixes(storage.node_layout.regions.size() - suffix_start),
+          steady_event_bytes(event_ports.transient_arena_size)
     {}
 
     /// Bind each transfer's private Event ring in allocated transfer order.
@@ -49623,6 +50524,7 @@ private:
     detail::EventPortBindingPlan& event_ports;
     std::vector<detail::PrimitiveExecutionStep>& steps;
     std::vector<std::optional<std::size_t>> event_suffixes;
+    std::size_t const steady_event_bytes;
 
     struct PortState {
         std::size_t representation;
@@ -49816,7 +50718,7 @@ private:
         std::size_t arena_offset;
     };
 
-    /// Compute the location of a compact temporary sequence in the arena.
+    /// Use one scratch offset after the steady Event arena for all merges.
     /// @param capacity Maximum number of events in the temporary sequence.
     std::expected<EventScratch, std::string> scratch_space(
         std::size_t capacity) const
@@ -49824,7 +50726,7 @@ private:
         constexpr auto mask = alignof(TimedEvent) - 1;
         constexpr auto offset = (sizeof(std::size_t) + mask) & ~mask;
         constexpr auto limit = std::numeric_limits<std::size_t>::max();
-        auto const bytes = event_ports.transient_arena_size;
+        auto const bytes = steady_event_bytes;
         if (capacity > (limit - offset) / sizeof(TimedEvent)
             || bytes > limit - mask)
             return std::unexpected(
@@ -49840,8 +50742,9 @@ private:
     /// Register a temporary sequence for materializing one invocation's events.
     /// @param storage Event type and maximum event count of the input suffix.
     /// @param group Producer group associated with the materialized sequence.
+    /// @param position Callback position where the copy and merge run.
     std::expected<std::size_t, std::string> allocate_event_scratch(
-        Storage const& storage, std::size_t group)
+        Storage const& storage, std::size_t group, std::size_t position)
     {
         auto const scratch = scratch_space(storage.event_capacity);
         if (!scratch) return std::unexpected(scratch.error());
@@ -49856,24 +50759,27 @@ private:
             .alignment = alignment,
             .transient_allocation = event_ports.transient_allocations.size(),
         });
-        register_event_scratch(index, *scratch, alignment);
+        register_event_scratch(index, *scratch, alignment, position);
         return index;
     }
 
-    /// Reserve the temporary arena extent for materializing a sequence.
+    /// Record a sequence view and reserve room for the largest temporary.
     /// @param representation Newly declared Event scratch port.
     /// @param scratch Byte extent and offset of its allocation.
     /// @param alignment Required alignment of the recorded events.
+    /// @param position The entire lifetime lies before this callback.
     void register_event_scratch(std::size_t representation,
-        EventScratch scratch, std::size_t alignment)
+        EventScratch scratch, std::size_t alignment, std::size_t position)
     {
         event_ports.transient_allocations.push_back({
             .representation_index = representation,
             .size_bytes = scratch.size,
             .alignment = alignment,
             .region_relative_offset = scratch.arena_offset,
+            .live_interval = {.begin = position, .end = position},
         });
-        event_ports.transient_arena_size = scratch.arena_offset + scratch.size;
+        auto& bytes = event_ports.transient_arena_size;
+        bytes = std::max(bytes, scratch.arena_offset + scratch.size);
         auto& max_alignment = event_ports.transient_arena_alignment;
         max_alignment = std::max(max_alignment, alignment);
     }
@@ -49932,6 +50838,7 @@ private:
     }
 
     /// Schedule copying and merging new input events before reading the suffix.
+    /// The merge is the last scratch reader and immediately follows the copy.
     /// @param binding Steady source and consumer callback.
     /// @param target Private ring to receive newly delivered events.
     /// @param storage Physical ring type and maximum retained event count.
@@ -49939,7 +50846,8 @@ private:
     Result schedule_input_merge(EventBinding const& binding, std::size_t target,
         Storage const& storage, std::size_t group)
     {
-        auto const temp = allocate_event_scratch(storage, group);
+        auto const temp = allocate_event_scratch(
+            storage, group, binding.position);
         if (!temp) return std::unexpected(temp.error());
         auto const source = binding.state.representation;
         auto const copy = make_input_event_copy(source, *temp, storage);
@@ -50067,9 +50975,11 @@ bool needs_transition_storage(RealtimePortStateTransitionPlan const& plan)
 /// Plan a stack layout and batch schedule for the bound cutover suffix.
 /// @param bindings Root with both Continuous and Event readers bound.
 /// @param storage Supplies the finite cutover horizon.
+/// @param steady Supplies the ready groups accepted for steady storage.
 std::expected<void, std::string> prepare_transition_root_execution(
     TransitionRootBindings& bindings,
-    RealtimePortStateTransitionStorage const& storage)
+    RealtimePortStateTransitionStorage const& storage,
+    detail::ExecutionPlan const& steady)
 {
     auto& root = bindings.realtime;
     auto& ports = root.ports;
@@ -50083,7 +50993,28 @@ std::expected<void, std::string> prepare_transition_root_execution(
     if (plan.sample_expiry_cursors.empty() && plan.event_expiry_samples == 0)
         return std::unexpected(
             "GraphJit transition root has no finite Sequential cursor horizon");
-    return split_unbatched_ready_groups(root);
+    return plan_transition_ready_groups(root, steady.ready_groups);
+}
+
+/// Copy storage bindings that suffixes can change and share region tables.
+/// @param steady Accepted binding, schedule and activity for the steady root.
+detail::RealtimeRootLowering inherit_transition_realtime(
+    detail::RealtimeRootLowering const& steady)
+{
+    auto const& ports = steady.ports;
+    auto const& execution = steady.execution;
+    return {
+        .ports = {
+            .sample_ports = ports.sample_ports,
+            .event_ports = ports.event_ports,
+        },
+        .execution = {
+            .primitive_steps = execution.primitive_steps,
+            .region_storage = execution.region_storage,
+        },
+        .primitive_activity = steady.primitive_activity,
+        .activity_frontiers = steady.activity_frontiers,
+    };
 }
 
 /// Bind private suffix views while retaining the steady root for later use.
@@ -50096,7 +51027,7 @@ std::expected<TransitionRootBindings, std::string> bind_transition_root(
     std::size_t first_suffix_region)
 {
     TransitionRootBindings bindings{
-        .realtime = steady.realtime,
+        .realtime = inherit_transition_realtime(steady.realtime),
         .realizations = steady.realtime_port_state_realizations,
     };
     auto continuous = bind_continuous_transition_suffixes(
@@ -50108,7 +51039,8 @@ std::expected<TransitionRootBindings, std::string> bind_transition_root(
         bindings.realizations.event_states);
     if (!events) return std::unexpected(std::move(events.error()));
 
-    auto execution = prepare_transition_root_execution(bindings, allocated);
+    auto execution = prepare_transition_root_execution(
+        bindings, allocated, steady.realtime.execution);
     if (!execution) return std::unexpected(std::move(execution.error()));
     return bindings;
 }
@@ -50141,23 +51073,40 @@ std::expected<RealtimeCutoverLowering, std::string> lower_cutover_suffix(
     };
 }
 
+/// Select the cutover windows for a live edit or an empty predecessor.
+/// @param steady Contains the new inventory and prepared startup windows.
+/// @param predecessor Supplies inherited state for a live graph edit.
+std::expected<RealtimePortStateTransitionPlan, std::string> select_cutover(
+    detail::SteadyLoweringPlan& steady,
+    LoweringTransitionInput const& predecessor)
+{
+    auto const& requirements = steady.plan.connections.realtime_port_states;
+    auto const& views = steady.plan.realtime_port_state_realizations;
+    auto& prepared = steady.continuous_cutover;
+    using Fresh = RealtimePortStateTransitionPlan;
+    if (auto* fresh = std::get_if<Fresh>(&prepared))
+        return finish_fresh_cutover(std::move(*fresh), requirements, views);
+    auto& continuous = std::get<ValidatedContinuousSuccessor>(prepared);
+    return plan_live_cutover(
+        predecessor, requirements, views, std::move(continuous));
+}
+
 /// Match port state and lower a cutover only when predecessor data is supplied.
-/// @param steady The successor's reusable root and port state inventory.
-/// @param layout Steady NodeStorage to place any required suffix after.
+/// @param steady The successor's reusable root, state, and NodeStorage.
 /// @param predecessor Active predecessor state, or null for steady compilation.
 /// @param block_size Largest project-relative Tick block the layout must hold.
 std::expected<RealtimeCutoverLowering, std::string> plan_realtime_cutover(
-    detail::LoweringPlan const& steady, NodeLayout layout,
+    detail::SteadyLoweringPlan& steady,
     LoweringTransitionInput const* predecessor, std::size_t block_size)
 {
-    if (!predecessor) return RealtimeCutoverLowering{.node_layout = std::move(layout)};
-    auto transfers = plan_realtime_port_state_transition(
-        predecessor->predecessor_requirements, predecessor->predecessor_realizations,
-        steady.connections.realtime_port_states, steady.realtime_port_state_realizations);
+    auto layout = std::move(steady.node_layout);
+    if (!predecessor)
+        return RealtimeCutoverLowering{.node_layout = std::move(layout)};
+    auto transfers = select_cutover(steady, *predecessor);
     if (!transfers) return std::unexpected(std::move(transfers.error()));
     if (needs_transition_storage(*transfers))
-        return lower_cutover_suffix(steady, std::move(layout), *predecessor,
-            std::move(*transfers), block_size);
+        return lower_cutover_suffix(steady.plan, std::move(layout),
+            *predecessor, std::move(*transfers), block_size);
     return RealtimeCutoverLowering{
         .node_layout = std::move(layout),
         .transition = TransitionLoweringPlan{.transfers = std::move(*transfers)},
@@ -50504,7 +51453,7 @@ std::vector<RealtimeObservationState> observable_tick_state(
 std::expected<std::shared_ptr<RealtimeRootPlan const>, std::string>
 build_cutover_tick_root(detail::LoweringPlan const& plan,
     std::optional<TransitionLoweringPlan>& transition,
-    RealtimeRootInputs const& roots)
+    RealtimeRootInputs& roots)
 {
     if (!transition || !transition->root)
         return std::shared_ptr<RealtimeRootPlan const>{};
@@ -50520,7 +51469,9 @@ std::expected<EmittedRootPlans, std::string> build_tick_root_plans(
     LoweringInput const& input, detail::LoweringPlan& plan,
     std::optional<TransitionLoweringPlan>& transition)
 {
-    auto const roots = prepare_realtime_root_inputs(input, plan);
+    auto roots = prepare_realtime_root_inputs(input, plan);
+    auto configs = prepare_root_configurations(plan, roots);
+    if (!configs) return std::unexpected(std::move(configs.error()));
     auto cutover = build_cutover_tick_root(plan, transition, roots);
     if (!cutover) return std::unexpected(std::move(cutover.error()));
     auto steady = build_realtime_root_plan(
@@ -50554,7 +51505,7 @@ constexpr std::array background_roots{
 /// @param symbols Records only the exported entry points that are emitted.
 std::expected<void, std::string> emit_background_roots(
     llvm::Module& module, detail::LoweringPlan const& plan,
-    std::span<EmittedNodeConfiguration const> configurations,
+    BackgroundConfigurationGlobals& configurations,
     LoweredGraphRootSymbols& symbols)
 {
     if (plan.connections.background.empty()) return {};
@@ -50577,16 +51528,14 @@ std::expected<LoweredGraphRootSymbols, std::string> emit_project_ir(
 {
     auto imported = emit_package_imports(input, plan.imports, module);
     if (!imported) return std::unexpected(std::move(imported.error()));
-    auto configurations = emit_node_configurations(plan.configurations, module);
-    if (!configurations)
-        return std::unexpected(std::move(configurations.error()));
     auto dispatched = define_sequential_input_dispatches(module, plan);
     if (!dispatched) return std::unexpected(std::move(dispatched.error()));
     LoweredGraphRootSymbols symbols;
     symbols.combine_sequential_input = root_combine_sequential_input_symbol;
     symbols.initialize_sequential_input = root_initialize_sequential_input_symbol;
+    BackgroundConfigurationGlobals configurations(module, plan.configurations);
     auto background = emit_background_roots(
-        module, plan, *configurations, symbols);
+        module, plan, configurations, symbols);
     if (!background) return std::unexpected(std::move(background.error()));
     return symbols;
 }
@@ -50769,8 +51718,7 @@ std::expected<LoweringOutput, std::string> lower_configured_graph_to_llvm(
     auto const* transition = required_transition(input, *steady, controls);
     auto const cutover_begin = LoweringClock::now();
     auto const block_size = input.specialization.block_size;
-    auto cutover = plan_realtime_cutover(
-        plan, std::move(steady->node_layout), transition, block_size);
+    auto cutover = plan_realtime_cutover(*steady, transition, block_size);
     if (!cutover) return std::unexpected(std::move(cutover.error()));
     auto const emit_begin = LoweringClock::now();
     auto output = emit_lowering_plan(
@@ -50803,29 +51751,42 @@ std::unexpected<std::string> invalid(std::string message)
     return std::unexpected(std::move(message));
 }
 
-// The generation Sequential cursor of one pace, or no_index.
-/// Find the sequential cursor owned by a port's absolute pace.
-/// @param plan Contains the generation's Continuous cursor table.
-/// @param pace_exponent Resolved log-rate relative to project pace.
-std::size_t
-pace_cursor(RealtimeRootPlan const& plan, std::int32_t pace_exponent)
+/// Check whether a resolved pace can be projected on the realtime lattice.
+/// @param pace Exponent relative to the project rate.
+constexpr bool valid_root_pace(std::int32_t pace) noexcept
 {
-    auto const& cursors = plan.sample_ports.storage.sequential_pace_cursors;
-    for (std::size_t cursor = 0; cursor < cursors.size(); ++cursor) {
-        if (cursors[cursor].absolute_pace_exponent == pace_exponent) return cursor;
-    }
-    return no_index;
+    return pace >= -pace_exponent_limit && pace < pace_exponent_limit;
+}
+
+/// Map a stored pace to its slot, including the lattice's positive endpoint.
+/// @param pace Exponent recorded in the root's storage inventory.
+constexpr std::size_t pace_cursor_slot(std::int32_t pace) noexcept
+{
+    if (pace < -pace_exponent_limit || pace > pace_exponent_limit)
+        return no_index;
+    return static_cast<std::size_t>(pace + pace_exponent_limit);
+}
+
+/// Find the generation's Sequential cursor for one absolute pace.
+/// @param plan Contains the table built from the accepted cursor inventory.
+/// @param pace Exponent relative to the project rate.
+std::size_t
+pace_cursor(RealtimeRootPlan const& plan, std::int32_t pace) noexcept
+{
+    auto const slot = pace_cursor_slot(pace);
+    if (slot == no_index) return no_index;
+    auto const cursor = plan.cursor_by_pace[slot];
+    if (cursor == no_pace_cursor) return no_index;
+    return cursor;
 }
 
 /// Check that the root can project this pace safely onto its timeline.
 /// @param pace_exponent Log-rate relative to the project sample lattice.
 Checked require_pace(std::int32_t pace_exponent)
 {
-    if (pace_exponent >= static_cast<std::int32_t>(sizeof(std::size_t) * 8)
-        || pace_exponent < -static_cast<std::int32_t>(sizeof(std::size_t) * 8)) {
+    if (!valid_root_pace(pace_exponent))
         return invalid(
             "GraphJit continuous pace is outside the Q64.64 lattice");
-    }
     return {};
 }
 
@@ -51166,8 +52127,162 @@ struct RegionGroupingKeys {
 
 /// Group equivalent native requests without validating the same request twice.
 /// @param request The region's bound callbacks and lowered operations.
-std::optional<RegionGroupingKeys> region_grouping_keys(
-    RegionSpecializationRequest const& request);
+RegionGroupingKeys region_grouping_keys(
+    PreparedRegionSpecializationRequest const& prepared);
+
+/// Combine the validated structure with the selected immutable bindings.
+/// @param structure The key of the region's runtime binding structure.
+/// @param values The key of embedded immutable inputs, empty for runtime reads.
+std::string region_code_key(
+    std::string_view structure, std::string_view values);
+
+// Only representations read through an activity summary need an epoch.
+class RootActivityLayout {
+    using Frontier = detail::ContinuousActivityFrontierPlan;
+    using Slots = std::vector<std::size_t>;
+    using Inputs = detail::ContinuousInputActivityPlan;
+
+    RealtimeRootPlan& root_;
+    std::vector<Frontier> frontiers_;
+    Slots frontier_slots_;
+
+public:
+    /// Compile the activity tables of one root after validating its steps.
+    /// @param root Supplies the bindings and receives compact activity slots.
+    explicit RootActivityLayout(RealtimeRootPlan& root) : root_(root) {}
+
+    /// Retain only the activity state read by scheduled TTL callbacks.
+    void build()
+    {
+        if (!has_activity()) return;
+        frontiers_.swap(root_.activity_frontiers);
+        frontier_slots_.assign(frontiers_.size(), no_index);
+        for (auto const& step : root_.steps) include_reader(step.primitive);
+        for (auto const& step : root_.steps) bind_writes(step.primitive);
+    }
+
+private:
+    /// Check whether any scheduled callback uses Time To Live activity.
+    bool has_activity()
+    {
+        auto const reads = [this](RootStep const& step) {
+            return root_.primitive_activity[step.primitive].has_value();
+        };
+        root_.tracks_activity = std::ranges::any_of(root_.steps, reads);
+        return root_.tracks_activity;
+    }
+
+    /// Assign a dense slot at the first activity reader of a representation.
+    /// @param slots Map from representation index to activity slot.
+    /// @param count Number of slots allocated so far.
+    /// @param representations Size of the full representation inventory.
+    /// @param index Physical representation being read.
+    static std::size_t assign_slot(
+        Slots& slots, std::size_t& count, std::size_t representations,
+        std::size_t index)
+    {
+        if (slots.empty()) slots.assign(representations, no_index);
+        auto& slot = slots[index];
+        if (slot == no_index) slot = count++;
+        return slot;
+    }
+
+    /// Save a Continuous frontier and allocate an epoch for its input.
+    /// @param index The original comparison frontier of one input channel.
+    std::size_t assign_frontier(std::size_t index)
+    {
+        auto& slot = frontier_slots_[index];
+        if (slot != no_index) return slot;
+        auto const& frontier = frontiers_[index];
+        auto const representation = frontier.representation;
+        auto& slots = root_.activity_slots;
+        auto const size = root_.sample_addresses.size();
+        if (representation != detail::no_sample_representation)
+            assign_slot(slots.sample, slots.sample_count, size, representation);
+        slot = root_.activity_frontiers.size();
+        root_.activity_frontiers.push_back(frontier);
+        return slot;
+    }
+
+    /// Remap the input's channel frontiers into the compact summary table.
+    /// @param input Validated input activity contract.
+    void include_continuous_input(Inputs& input)
+    {
+        if (input.static_constant || input.changed_during_transition) return;
+        for (auto& channel : input.channels)
+            channel.frontier = assign_frontier(channel.frontier);
+    }
+
+    /// Assign slots to Event inputs that share a representation summary.
+    /// @param index Concrete callback that will read the Event inputs.
+    void include_event_inputs(std::size_t index)
+    {
+        auto& primitive = root_.primitives[index];
+        auto const& inputs = root_.event_ports.primitives[index].inputs;
+        auto const count = inputs.size();
+        auto& selected = primitive.event_input_activity;
+        selected.assign(count, no_index);
+        std::vector<bool> supplied(count);
+        mark_supplied_event_inputs(primitive.tick, supplied);
+        auto& activity = root_.activity_slots;
+        auto const representations = root_.event_addresses.size();
+        for (std::size_t port = 0; port < count; ++port) {
+            if (supplied[port] || !inputs[port].storage) continue;
+            selected[port] = assign_slot(activity.event, activity.event_count,
+                representations, *inputs[port].storage);
+        }
+    }
+
+    /// Mark Event slots supplied or staged from the current invocation.
+    /// @param tick Maps invocation slots to authored Event input indices.
+    /// @param supplied Marks the inputs that bypass shared activity summaries.
+    static void mark_supplied_event_inputs(
+        std::optional<RootTickSlots> const& tick, std::vector<bool>& supplied)
+    {
+        if (!tick) return;
+        for (auto const port : tick->event_inputs) supplied[port] = true;
+    }
+
+    /// Include only the inputs whose callback has a runtime activity plan.
+    /// @param index Primitive whose reader indices will be remapped.
+    void include_reader(std::size_t index)
+    {
+        auto& selected = root_.primitive_activity[index];
+        if (!selected) return;
+        for (auto& input : selected->continuous_inputs)
+            include_continuous_input(input);
+        include_event_inputs(index);
+    }
+
+    /// Record only callback outputs that can invalidate an activity summary.
+    /// @param index Concrete callback whose writes are needed at runtime.
+    void bind_writes(std::size_t index)
+    {
+        auto& node = root_.primitives[index];
+        auto const& continuous = root_.sample_ports.primitives[index];
+        auto const& events = root_.event_ports.primitives[index];
+        auto const& slots = root_.activity_slots;
+        bind_output_slots(continuous.outputs, slots.sample,
+            node.sample_activity_writes);
+        bind_output_slots(events.outputs, slots.event,
+            node.event_activity_writes);
+    }
+
+    /// Select the compact slots updated by a callback's realtime outputs.
+    /// @param ports Accepted bindings in authored output order.
+    /// @param slots Maps output representations to optional activity slots.
+    /// @param writes Output epoch slots that the callback will invalidate.
+    static void bind_output_slots(
+        auto const& ports, Slots const& slots, Slots& writes)
+    {
+        if (slots.empty()) return;
+        for (auto const& port : ports) {
+            if (!port.realtime) continue;
+            auto const slot = slots[*port.storage];
+            if (slot != no_index) writes.push_back(slot);
+        }
+    }
+};
 
 class RootFrameStorageLayout {
     RealtimeRootPlan& plan_;
@@ -51238,15 +52353,14 @@ private:
     /// Reserve writer epochs and summaries when any callback tracks activity.
     void bind_activity()
     {
-        auto const track = plan_.tracks_activity;
-        auto const& storage = plan_.sample_ports.storage;
-        auto const continuous = track ? storage.representations.size() : 0;
-        auto const events = track ? plan_.event_ports.ports.size() : 0;
-        auto const frontiers = track ? plan_.activity_frontiers.size() : 0;
-        layout_.sample_epochs = take<std::size_t>(continuous);
-        layout_.event_epochs = take<std::size_t>(events);
-        layout_.continuous_summaries = take<ContinuousActivitySummary>(frontiers);
-        layout_.event_summaries = take<EventActivitySummary>(events);
+        auto const& slots = plan_.activity_slots;
+        auto const frontiers = plan_.tracks_activity
+            ? plan_.activity_frontiers.size() : 0;
+        layout_.sample_epochs = take<std::size_t>(slots.sample_count);
+        layout_.event_epochs = take<std::size_t>(slots.event_count);
+        layout_.continuous_summaries =
+            take<ContinuousActivitySummary>(frontiers);
+        layout_.event_summaries = take<EventActivitySummary>(slots.event_count);
     }
 
     /// Reserve knob latches and arrays shared by the largest native batch.
@@ -51278,13 +52392,283 @@ private:
     }
 };
 
+/// Include an index range, merging adjacent ranges in order.
+/// @param ranges An ordered list of ranges in the same table.
+/// @param begin First index of the new range.
+/// @param count Number of indices in the new range.
+void append_tick_range(
+    std::vector<TickInvocationSlotRange>& ranges, std::size_t begin,
+    std::size_t count)
+{
+    if (count == 0) return;
+    auto* previous = ranges.empty() ? nullptr : &ranges.back();
+    if (previous && previous->begin + previous->count == begin)
+        previous->count += count;
+    else ranges.push_back({begin, count});
+}
+
+// Reflected pointer patches cover the node-facing bindings. Operations and
+// input staging also address representations directly, through their plans.
+class RootPartRepresentationUses {
+    RealtimeRootPlan const& root_;
+    std::vector<bool> continuous_;
+    std::vector<bool> events_;
+
+public:
+    /// Start an empty address inventory for one part of Tick.
+    /// @param root Owns both parts' storage tables and accepted schedule.
+    explicit RootPartRepresentationUses(RealtimeRootPlan const& root)
+        : root_(root), continuous_(root.sample_addresses.size()),
+          events_(root.event_addresses.size())
+    {}
+
+    /// Include the representations addressed by one callback's binding patches.
+    /// @param pointers Pointer fields written before that callback can run.
+    void include_pointers(std::span<BindingPointer const> pointers)
+    {
+        for (auto const& patch : pointers) include_pointer(patch);
+    }
+
+    /// Include the extra operands used to stage a callback's input values.
+    /// @param primitive Callback receiving the staged inputs.
+    void include_staged_inputs(std::size_t primitive)
+    {
+        auto const& continuous = root_.sample_ports.primitives[primitive];
+        for (auto const& input : continuous.inputs)
+            include_continuous_input(input);
+        auto const& events = root_.event_ports.primitives[primitive];
+        for (auto const& input : events.inputs) include_event_input(input);
+    }
+
+    /// Include storage actions and specialization addresses of a Tick part.
+    /// @param early Select the ready groups before the foreground playhead.
+    void include_groups(bool early)
+    {
+        auto const& groups = root_.execution.ready_groups;
+        auto const split = root_.first_foreground_group;
+        auto const begin = early ? 0 : split;
+        auto const end = early ? split : groups.size();
+        for (auto group = begin; group < end; ++group) include_group(group);
+    }
+
+    /// Coalesce the address slots this part will resolve at entry.
+    /// @param result Receives ranges for the two representation tables.
+    void store_ranges(RootPartPreparation& result)
+    {
+        for (auto const& value : root_.root_stack.early_to_foreground) {
+            auto& used = value.kind == PortKind::sample ? continuous_ : events_;
+            used[value.representation] = false;
+        }
+        result.sample_addresses = coalesce(continuous_);
+        result.event_addresses = coalesce(events_);
+    }
+
+private:
+    /// Make contiguous ranges of active representation slots.
+    /// @param used Whether each representation address must be resolved.
+    static std::vector<TickInvocationSlotRange> coalesce(
+        std::vector<bool> const& used)
+    {
+        std::vector<TickInvocationSlotRange> ranges;
+        for (std::size_t index = 0; index < used.size(); ++index) {
+            if (used[index]) append_tick_range(ranges, index, 1);
+        }
+        return ranges;
+    }
+
+    /// Select the representation table named by a reflected binding patch.
+    /// @param patch Pointer field with a representation or a raw arena base.
+    void include_pointer(BindingPointer const& patch)
+    {
+        using enum BindingPointerBase;
+        if (patch.base == sample_representation)
+            continuous_[patch.representation] = true;
+        if (patch.base == event_representation)
+            events_[patch.representation] = true;
+    }
+
+    /// Add Continuous channel storage used directly by input staging.
+    /// @param channels Planned channel addresses of one staging operand.
+    void include_channels(auto const& channels)
+    {
+        for (auto const& channel : channels)
+            continuous_[channel.storage] = true;
+    }
+
+    /// Include the input operands and destinations outside reflected pointers.
+    /// @param input Continuous input plan used to stage knobs and fill gaps.
+    void include_continuous_input(
+        detail::PrimitiveSampleInputBindingPlan const& input)
+    {
+        include_channels(input.realtime_operand_channels);
+        include_channels(input.coverage_operand_channels);
+        include_channels(input.manual_operand_channels);
+        include_channels(input.manual_timeline_channels);
+    }
+
+    using EventInput = detail::PrimitiveEventInputBindingPlan;
+
+    /// Include the scratch operands of a mixed Sequential Event input.
+    /// @param input Event input staging and its optional background operand.
+    void include_event_input(EventInput const& input)
+    {
+        if (!input.combines_invocation_supplied) return;
+        events_[*input.realtime_operand_storage] = true;
+        events_[*input.combined_storage] = true;
+    }
+
+    /// Include all interpreter and native operations at one ready frontier.
+    /// @param index Ready group whose steps and regions belong to this part.
+    void include_group(std::size_t index)
+    {
+        auto const& group = root_.execution.ready_groups[index];
+        for (auto const id : group.primitive_steps)
+            include_scope(root_.steps[id]);
+        for (auto const id : group.cyclic_regions) include_region(id);
+        auto const& acyclic = root_.acyclic_groups[index];
+        for (auto const id : acyclic.specialized_regions) include_region(id);
+    }
+
+    /// Include all addresses passed to a region and its prologue and epilogue.
+    /// @param index Region index in the root's execution plan.
+    void include_region(std::size_t index)
+    {
+        auto const& region = root_.regions[index];
+        include_scope(region);
+        if (!region.specialization) return;
+        for (auto const id : region.specialization->sample_representations)
+            continuous_[id] = true;
+    }
+
+    /// Include storage actions before and after a callback or region.
+    /// @param scope Holds the two ordered lists of root operations.
+    void include_scope(auto const& scope)
+    {
+        for (auto const operation : scope.before) include(operation);
+        for (auto const operation : scope.after) include(operation);
+    }
+
+    /// Include the source and target of a copy or transform.
+    /// @param used Address inventory for the operation's value kind.
+    /// @param operation Holds source and target representation indices.
+    static void include_pair(std::vector<bool>& used, auto const& operation)
+    {
+        used[operation.source_representation] = true;
+        used[operation.target_representation] = true;
+    }
+
+    /// Include the Event sequence read or written by one Event storage action.
+    /// @param operation Accepted operation and its index into the Event plan.
+    void include_event(RootOperation operation)
+    {
+        auto const& plan = root_.event_ports;
+        auto const id = operation.index;
+        using enum RootOperationKind;
+        switch (operation.kind) {
+        case event_sequence_reset: events_[id] = true; return;
+        case event_ring_prune:
+            events_[plan.persistent_rings[id].storage] = true;
+            return;
+        case event_carry_restore:
+        case event_carry_commit: {
+            auto const& carry = plan.carry_operations[id];
+            events_[carry.working_representation] = true;
+            events_[carry.persistent_representation] = true;
+            return;
+        }
+        case event_merge: return include_event_merge(plan.merges[id]);
+        case event_materialize:
+            return include_pair(events_, plan.materializations[id]);
+        case event_feedback_append:
+            return include_pair(events_, plan.feedback_operations[id]);
+        default: std::unreachable();
+        }
+    }
+
+    /// Include the input sequences and result buffer of one Event merge.
+    /// @param merge Defines the complete set of operands.
+    void include_event_merge(detail::EventMergePlan const& merge)
+    {
+        events_[merge.target_representation] = true;
+        for (auto const source : merge.source_representations)
+            events_[source] = true;
+    }
+
+    using Contribution = detail::SampleCompositionContributionPlan;
+
+    /// Include the sources and alignment storage of a Continuous composition.
+    /// @param contributions Configured operands of one composition operation.
+    /// @param target Destination that receives the combined values.
+    void include_composition(
+        std::span<Contribution const> contributions, std::size_t target)
+    {
+        continuous_[target] = true;
+        for (auto const& term : contributions) include_contribution(term);
+    }
+
+    /// Include the original producers and delayed alignment of one term.
+    /// @param term Input values used by the contribution's channel transform.
+    void include_contribution(
+        detail::SampleCompositionContributionPlan const& term)
+    {
+        auto const alignment = term.feedback_alignment_representation;
+        if (alignment != detail::no_sample_representation)
+            continuous_[alignment] = true;
+        for (auto const& source : term.sources)
+            continuous_[source.source_representation] = true;
+    }
+
+    /// Include a detached Continuous cable writer's reads and writes.
+    /// @param timeline Destination and the selected copy or composition.
+    void include_feedback(detail::SampleFeedbackTimelinePlan const& timeline)
+    {
+        auto const& writer = timeline.writer;
+        auto const target = timeline.timeline_representation;
+        using Kind = detail::SampleFeedbackTimelineWriterKind;
+        if (writer.kind == Kind::composition)
+            return include_composition(
+                writer.composition_contributions, target);
+        continuous_[target] = true;
+        continuous_[writer.source_representation] = true;
+    }
+
+    /// Include addresses used directly by a scheduled storage operation.
+    /// @param operation Accepted operation after placement in the schedule.
+    void include(RootOperation operation)
+    {
+        auto const& storage = root_.sample_ports.storage;
+        auto const id = operation.index;
+        using enum RootOperationKind;
+        switch (operation.kind) {
+        case observation_output:
+        case observation_state: return;
+        case sample_carry_restore:
+        case sample_carry_commit: {
+            auto const& carry = storage.carry_operations[id];
+            continuous_[carry.representation_index] = true;
+            return;
+        }
+        case sample_materialization:
+            return include_pair(continuous_, storage.materializations[id]);
+        case sample_composition: {
+            auto const& mix = storage.compositions[id];
+            auto const target = mix.target_representation;
+            return include_composition(mix.contributions, target);
+        }
+        case sample_feedback_write:
+            return include_feedback(storage.feedback_timelines[id]);
+        default: return include_event(operation);
+        }
+    }
+};
+
 class RootPlanBuilder {
     using ContinuousInputBinding = detail::PrimitiveSampleInputBindingPlan;
     using ContinuousOutputBinding = detail::PrimitiveSampleOutputBindingPlan;
 
     detail::LoweringPlan const& lowering_;
     RealtimeRootPlan& plan_;
-    RealtimeRootInputs const& root_inputs_;
+    RealtimeRootInputs& root_inputs_;
     RegionSpecializationProvider* specializations_ = nullptr;
     std::vector<std::uint8_t> materialization_ready_{};
     std::vector<std::uint8_t> composition_ready_{};
@@ -51302,7 +52686,7 @@ public:
     RootPlanBuilder(
         detail::LoweringPlan const& lowering,
         RealtimeRootPlan& plan,
-        RealtimeRootInputs const& root_inputs,
+        RealtimeRootInputs& root_inputs,
         RegionSpecializationProvider* specializations)
         : lowering_(lowering)
         , plan_(plan)
@@ -51314,6 +52698,24 @@ public:
     /// then place the final frame.
     Checked build()
     {
+        prepare_operation_tables();
+        if (auto valid = build_addresses(); !valid) return valid;
+        if (auto valid = build_authored_extents(); !valid) return valid;
+        if (auto valid = build_primitives(); !valid) return valid;
+        if (auto valid = build_steps(); !valid) return valid;
+        if (auto valid = build_groups(); !valid) return valid;
+        RootActivityLayout(plan_).build();
+        auto const early = early_tick_primitives();
+        plan_tick_parts(early);
+        build_region_specializations();
+        prepare_root_parts(early);
+        return RootFrameStorageLayout(plan_, binding_alignment_).build();
+    }
+
+private:
+    /// Reserve tables for active Tick bindings and scheduled storage actions.
+    void prepare_operation_tables()
+    {
         auto const& storage = plan_.sample_ports.storage;
         plan_.materializations.resize(storage.materializations.size());
         plan_.compositions.resize(storage.compositions.size());
@@ -51323,19 +52725,8 @@ public:
         feedback_ready_.resize(storage.feedback_timelines.size());
         sample_carry_ready_.resize(storage.carry_operations.size());
         primitive_ready_.resize(plan_.sample_ports.primitives.size());
-
-        if (auto valid = build_addresses(); !valid) return valid;
-        if (auto valid = build_authored_extents(); !valid) return valid;
-        if (auto valid = build_primitives(); !valid) return valid;
-        if (auto valid = build_steps(); !valid) return valid;
-        if (auto valid = build_groups(); !valid) return valid;
-        plan_tick_parts();
-        build_region_specializations();
-        build_binding_template_copies();
-        return RootFrameStorageLayout(plan_, binding_alignment_).build();
     }
 
-private:
     /// Collect which primitives own their callback state on the early worker.
     std::vector<bool> early_tick_primitives() const
     {
@@ -51350,21 +52741,6 @@ private:
             early[step.configuration_index] = true;
         }
         return early;
-    }
-
-    /// Include an invocation's slot range, merging adjacent ranges in order.
-    /// @param ranges Existing ranges of callback bindings of the same kind.
-    /// @param begin First binding slot used by this invocation.
-    /// @param count Number of slots used by this invocation.
-    static void append_tick_slot_range(
-        std::vector<TickInvocationSlotRange>& ranges, std::size_t begin,
-        std::size_t count)
-    {
-        if (count == 0) return;
-        auto* previous = ranges.empty() ? nullptr : &ranges.back();
-        if (previous && previous->begin + previous->count == begin)
-            previous->count += count;
-        else ranges.push_back({begin, count});
     }
 
     using Invocation = TickNodeInvocationPlan;
@@ -51398,14 +52774,14 @@ private:
         slots.primitives.push_back(index);
         auto const& call = plan_.primitives[index].tick->invocation;
         for (auto const& member : tick_slot_members)
-            append_tick_slot_range(slots.bindings.*member.ranges,
+            append_tick_range(slots.bindings.*member.ranges,
                 call.*member.begin, call.*member.count);
     }
 
     /// Separate invocation ranges and manual knob latches by Tick ownership.
-    void plan_tick_parts()
+    /// @param early Whether each primitive executes on the early worker.
+    void plan_tick_parts(std::vector<bool> const& early)
     {
-        auto const early = early_tick_primitives();
         for (auto const index : plan_.tick_primitives)
             bind_tick_invocation_part(index, early[index]);
         plan_manual_control_latches(early);
@@ -51498,18 +52874,6 @@ private:
     using EventRepresentation = detail::EventRepresentationPlan;
     using AddressResult = std::expected<RootAddress, std::string>;
 
-    /// Keep immutable storage alive and expose the bytes to root bindings.
-    /// @param bytes Fills one immutable representation and transfers ownership.
-    RootAddress pin_immutable_storage(AlignedBytes bytes)
-    {
-        RootAddress const address{
-            .base = RootAddressBase::immutable,
-            .immutable = bytes.data(),
-        };
-        plan_.immutable_storage.push_back(std::move(bytes));
-        return address;
-    }
-
     /// Calculate the total number of values in a fixed Continuous buffer.
     /// @param port Supplies the channel geometry and immutable value.
     static std::expected<std::size_t, std::string> constant_value_count(
@@ -51536,14 +52900,10 @@ private:
     {
         auto count = constant_value_count(port);
         if (!count) return std::unexpected(std::move(count.error()));
-        auto const size = port.geometry.value_size_bytes;
-        AlignedBytes bytes(*count * size, port.geometry.element_alignment);
-        auto* write = bytes.data();
-        for (std::size_t index = 0; index < *count; ++index) {
-            std::memcpy(write, port.constant_value->data(), size);
-            write += size;
-        }
-        return pin_immutable_storage(std::move(bytes));
+        auto const size = *count * port.geometry.value_size_bytes;
+        auto const alignment = port.geometry.element_alignment;
+        return root_inputs_.immutable_buffers.bind(
+            *port.constant_value, size, alignment);
     }
 
     /// Resolve an arena allocation to a checked byte offset in root scratch.
@@ -51593,9 +52953,9 @@ private:
     /// @param port Describes the sequence's ABI extent and alignment.
     AddressResult bind_empty_event_address(EventRepresentation const& port)
     {
-        AlignedBytes bytes(port.size_bytes, port.alignment);
-        if (bytes.size() != 0) std::memset(bytes.data(), 0, bytes.size());
-        return pin_immutable_storage(std::move(bytes));
+        constexpr std::array zero{std::byte{0}};
+        return root_inputs_.immutable_buffers.bind(
+            zero, port.size_bytes, port.alignment);
     }
 
     /// Locate an Event stream or materialize a shared immutable empty sequence.
@@ -51653,9 +53013,44 @@ private:
         if (!std::has_single_bit(plan_.root_stack.alignment))
             return invalid(
                 "GraphJit realtime root stack alignment is not a power of two");
+        auto indexed = index_pace_cursors();
+        if (!indexed) return indexed;
         auto continuous = build_continuous_addresses();
         if (!continuous) return continuous;
         return build_event_addresses();
+    }
+
+    /// Index each accepted cursor by its bounded absolute pace.
+    Checked index_pace_cursors()
+    {
+        auto& table = plan_.cursor_by_pace;
+        table.fill(no_pace_cursor);
+        auto const& ports = plan_.sample_ports.storage;
+        auto const& cursors = ports.sequential_pace_cursors;
+        if (cursors.size() > table.size())
+            return invalid("GraphJit realtime root has too many pace cursors");
+        for (std::size_t index = 0; index < cursors.size(); ++index) {
+            auto const pace = cursors[index].absolute_pace_exponent;
+            auto valid = index_pace_cursor(pace, index);
+            if (!valid) return valid;
+        }
+        plan_.extents_by_cursor.resize(cursors.size());
+        return {};
+    }
+
+    /// Add one validated pace cursor to the lookup table.
+    /// @param pace Exponent relative to the project sample grid.
+    /// @param index Position of the cursor in the storage inventory.
+    Checked index_pace_cursor(std::int32_t pace, std::size_t index)
+    {
+        auto const slot = pace_cursor_slot(pace);
+        if (slot == no_index)
+            return invalid("GraphJit pace cursor is outside the lattice");
+        auto& cursor = plan_.cursor_by_pace[slot];
+        if (cursor != no_pace_cursor)
+            return invalid("GraphJit realtime root has a duplicate pace");
+        cursor = static_cast<std::uint8_t>(index);
+        return {};
     }
 
     /// Bind producer counters that track how far revisable values were
@@ -51669,8 +53064,12 @@ private:
         auto const& extents = storage.producer_authored_extents;
         auto& bindings = plan_.authored_extents;
         for (std::size_t index = extents.size(); index-- > 0;) {
-            auto const source = extents[index].source_representation;
+            auto const& extent = extents[index];
+            auto const source = extent.source_representation;
             if (source >= bindings.size()) return invalid(missing_storage);
+            auto cursor = require_cursor(plan_, extent.absolute_pace_exponent);
+            if (!cursor) return std::unexpected(std::move(cursor.error()));
+            plan_.extents_by_cursor[*cursor].push_back(index);
             // The first extent of a representation is the one the root reads.
             bindings[source] = index;
         }
@@ -52643,7 +54042,7 @@ private:
     bool primitive_inventories_agree(std::size_t count) const
     {
         return plan_.event_ports.primitives.size() == count
-            && lowering_.configurations.nodes.size() == count
+            && plan_.node_configurations->size() == count
             && lowering_.imports.primitive_callbacks.size() == count
             && plan_.primitive_activity.size() == count;
     }
@@ -52681,70 +54080,6 @@ private:
             plan_.primitives[owner].manual_controls.push_back(index);
         }
         return {};
-    }
-
-    /// Resolve one configured pointer without embedding a process address.
-    /// @param relocation Immutable bytes, retained global, or null pointer.
-    /// @param primitive Owns the lifetime of referenced immutable bytes.
-    std::expected<void const*, std::string> configuration_pointer(
-        detail::NodeConfigurationRelocationPlan const& relocation,
-        RootPrimitive& primitive) const
-    {
-        if (relocation.immutable_data) {
-            auto const& immutable = relocation.immutable_data;
-            primitive.immutable_config_data.push_back(immutable);
-            auto const& storage = immutable->storage;
-            auto const* data = static_cast<std::byte const*>(storage.get());
-            return data + relocation.addend;
-        }
-        if (relocation.retained_global_symbol.empty()) return nullptr;
-        auto const& globals = root_inputs_.retained_globals;
-        auto const found = globals.find(relocation.retained_global_symbol);
-        if (found == globals.end())
-            return invalid(
-                "planned node configuration relocation references"
-                " an unavailable retained global");
-        auto const* address = static_cast<std::byte const*>(found->second);
-        return address + relocation.addend;
-    }
-
-    /// Populate configured pointers while checking order and byte bounds.
-    /// @param config Owns authored data and validated pointer relocations.
-    /// @param primitive Owns the aligned copy and immutable-pointer lifetimes.
-    Checked relocate_node_data(
-        detail::NodeConfigurationPlan const& config, RootPrimitive& primitive)
-    {
-        std::size_t cursor = 0;
-        auto const size = config.bytes.size();
-        constexpr auto invalid_offset =
-            "planned node configuration relocation is outside configuration bytes";
-        for (auto const& relocation : config.relocations) {
-            auto const offset = relocation.byte_offset;
-            auto const fits = byte_extent_fits(size, offset, sizeof(void*));
-            if (offset < cursor || !fits) return invalid(invalid_offset);
-            auto pointer = configuration_pointer(relocation, primitive);
-            if (!pointer) return invalid(std::move(pointer.error()));
-            auto* destination = primitive.node_data.data() + offset;
-            std::memcpy(destination, &*pointer, sizeof(*pointer));
-            cursor = offset + sizeof(void*);
-        }
-        return {};
-    }
-
-    /// Allocate one primitive's aligned callback data and fix up its pointers.
-    /// @param index Primitive position in the lowering and runtime inventories.
-    Checked prepare_node_data(std::size_t index)
-    {
-        auto& primitive = plan_.primitives[index];
-        auto const& config = lowering_.configurations.nodes[index];
-        if (!std::has_single_bit(config.alignment))
-            return invalid(
-                "GraphJit node configuration alignment is not a power of two");
-        auto const size = config.bytes.size();
-        primitive.node_data = AlignedBytes(size, config.alignment);
-        if (size != 0)
-            std::memcpy(primitive.node_data.data(), config.bytes.data(), size);
-        return relocate_node_data(config, primitive);
     }
 
     /// Expose native callback and observation bindings, when they exist.
@@ -52875,8 +54210,8 @@ private:
     /// @param index Primitive position in the accepted lowering plan.
     Checked build_primitive(std::size_t index)
     {
-        auto config = prepare_node_data(index);
-        if (!config) return config;
+        auto const& configs = *plan_.node_configurations;
+        plan_.primitives[index].node_data = configs[index].bytes.data();
         bind_primitive_callbacks(index);
         auto const& callbacks = lowering_.imports.primitive_callbacks;
         auto const bundle = callbacks[index].bundle;
@@ -52894,6 +54229,11 @@ private:
         return build_input_resolution(index);
     }
 
+    // The shape of the binding template groups pointer fields by primitive.
+    // State pointers are added while building steps in execution order.
+    std::vector<TickInvocationSlotRange> primitive_pointer_ranges_;
+    std::vector<std::size_t> primitive_state_pointers_;
+
     /// Index callback-owned records, prepare concrete callback bindings, and
     /// assemble the fixed root ABI template from those validated bindings.
     Checked build_primitives()
@@ -52902,12 +54242,11 @@ private:
         if (!primitive_inventories_agree(count))
             return invalid(
                 "GraphJit realtime root primitive inventories disagree");
-        auto const tracks = [](auto const& activity) {
-            return activity.has_value();
-        };
-        auto const& activity = plan_.primitive_activity;
-        plan_.tracks_activity = std::ranges::any_of(activity, tracks);
         plan_.primitives.resize(count);
+        if (plan_.first_foreground_group != 0) {
+            primitive_pointer_ranges_.resize(count);
+            primitive_state_pointers_.resize(count, no_index);
+        }
         auto coverage = index_live_coverage_histories();
         if (!coverage) return coverage;
         auto controls = index_root_manual_controls();
@@ -53116,13 +54455,11 @@ private:
     Checked classify_tick_event_inputs(RootTickSlots& tick, std::size_t index)
     {
         auto const& inputs = plan_.event_ports.primitives[index].inputs;
-        auto& supplied = plan_.primitives[index].slot_supplied_event_inputs;
         for (std::size_t slot = 0; slot < tick.event_inputs.size(); ++slot) {
             auto const port = tick.event_inputs[slot];
             auto const& input = inputs[port];
             auto valid = validate_tick_event_input(input);
             if (!valid) return valid;
-            supplied[port] = 1;
             auto& destination = input.storage ? tick.event_timeline_slots
                                               : tick.event_overlay_slots;
             destination.push_back(slot);
@@ -53229,8 +54566,6 @@ private:
         std::optional<BackgroundNodeIndex> background_node)
     {
         auto& primitive = plan_.primitives[index];
-        auto const events = plan_.event_ports.primitives[index].inputs.size();
-        primitive.slot_supplied_event_inputs.assign(events, 0);
         if (!background_node) return {};
         auto const node = *background_node;
         auto const& runtime = lowering_.connections.background.tick_runtime;
@@ -53916,18 +55251,16 @@ private:
     /// Write only realtime outputs into the compact callback array.
     /// @param outputs Authored outputs with their realtime flags.
     /// @param base Scratch offset of the output's reflected array.
-    /// @param representations Receives physical indices in that compact order.
     /// @param emit Stream-kind writer of each binding.
     template<class ABI>
-    Checked emit_output_bindings(auto const& outputs, std::size_t base,
-        std::vector<std::size_t>& representations, auto emit)
+    Checked
+    emit_output_bindings(auto const& outputs, std::size_t base, auto emit)
     {
         std::size_t compact = 0;
         for (auto const& output : outputs) {
             if (!output.realtime) continue;
             auto ready = (this->*emit)(output, base + compact * sizeof(ABI));
             if (!ready) return ready;
-            representations.push_back(*output.storage);
             ++compact;
         }
         return {};
@@ -53992,7 +55325,6 @@ private:
         if (!ready) return ready;
         ready = emit_output_bindings<ReflectedContinuousOutputPortBinding>(
             continuous.outputs, primitive.sample_outputs_offset,
-            primitive.output_sample_representations,
             &RootPlanBuilder::emit_continuous_output_binding);
         if (!ready) return ready;
         ready = emit_input_bindings<ReflectedEventInputPortBinding>(
@@ -54001,7 +55333,6 @@ private:
         if (!ready) return ready;
         ready = emit_output_bindings<ReflectedEventOutputPortBinding>(
             events.outputs, primitive.event_outputs_offset,
-            primitive.output_event_representations,
             &RootPlanBuilder::emit_event_output_binding);
         if (!ready) return ready;
         emit_tick_context(index);
@@ -54017,8 +55348,12 @@ private:
             reserve_primitive_binding_arrays(i);
         position_binding_arrays();
         for (std::size_t i = 0; i < count; ++i) {
+            auto const first = plan_.binding_pointers.size();
             auto status = emit_primitive_bindings(i);
             if (!status) return status;
+            if (primitive_pointer_ranges_.empty()) continue;
+            auto const last = plan_.binding_pointers.size();
+            primitive_pointer_ranges_[i] = {first, last - first};
         }
         return {};
     }
@@ -54123,13 +55458,16 @@ private:
     }
 
     /// Bind callback-local State when present in the accepted storage plan.
-    /// @param primitive Callback template receiving the State span.
+    /// @param index Callback template receiving the State span.
     /// @param state NodeStorage region holding this primitive's State.
-    void bind_step_state(RootPrimitive const& primitive,
+    void bind_step_state(std::size_t index,
         detail::PrimitiveStoragePlan const& state)
     {
         if (!state.has_state) return;
+        if (!primitive_state_pointers_.empty())
+            primitive_state_pointers_[index] = plan_.binding_pointers.size();
         using StateSpan = ReflectedSpan<std::byte>;
+        auto const& primitive = plan_.primitives[index];
         auto const span = primitive.context_offset
             + offsetof(ReflectedNodeTickContext, state);
         auto const field = span - plan_.binding_offset + offsetof(StateSpan, extent);
@@ -54261,7 +55599,7 @@ private:
         if (!valid) return valid;
         auto const primitive = step.configuration_index;
         auto const& state = lowering_.primitive_storage[step.storage_index];
-        bind_step_state(plan_.primitives[primitive], state);
+        bind_step_state(primitive, state);
         auto& root = plan_.steps[index];
         auto const& tick = plan_.primitives[primitive].tick;
         root.primitive = primitive;
@@ -54335,7 +55673,7 @@ private:
     /// @param index Region owning the operations before and after its slices.
     Checked bind_cyclic_region(std::size_t index)
     {
-        auto const& regions = plan_.execution.regions;
+        auto const regions = plan_.execution.regions();
         if (index >= regions.size())
             return invalid(
                 "GraphJit ready group references a missing cyclic region");
@@ -54397,7 +55735,7 @@ private:
     {
         auto const& execution = plan_.execution;
         auto const& groups = execution.ready_groups;
-        plan_.regions.resize(execution.regions.size());
+        plan_.regions.resize(execution.regions().size());
         plan_.acyclic_groups.resize(groups.size());
         for (std::size_t index = 0; index < groups.size(); ++index) {
             auto const& group = groups[index];
@@ -54834,10 +56172,10 @@ private:
         return {};
     }
 
-    /// Copy static reflected bindings into a specialized callback request.
+    /// Borrow static reflected bindings for the duration of specialization.
     /// @param primitive Supplies validated ABI offsets in the root template.
-    /// @param request Supplies channel counts and receives the complete bytes.
-    RegionResult copy_specialization_bindings(
+    /// @param request Supplies channel counts and receives the byte views.
+    RegionResult view_specialization_bindings(
         RootPrimitive const& primitive, StepRequest& request) const
     {
         auto const input_count = request.input_channel_counts.size();
@@ -54855,9 +56193,9 @@ private:
             primitive.context_offset, sizeof(ReflectedNodeTickContext));
         if (!inputs || !outputs || !context)
             return RegionError("a binding lies outside the binding template");
-        request.inputs.assign(inputs->begin(), inputs->end());
-        request.outputs.assign(outputs->begin(), outputs->end());
-        request.context.assign(context->begin(), context->end());
+        request.inputs = *inputs;
+        request.outputs = *outputs;
+        request.context = *context;
         return {};
     }
 
@@ -54912,7 +56250,7 @@ private:
         if (!inputs) return inputs;
         auto outputs = append_specialization_outputs(ports.outputs, request);
         if (!outputs) return outputs;
-        return copy_specialization_bindings(plan_.primitives[index], request);
+        return view_specialization_bindings(plan_.primitives[index], request);
     }
 
     /// Add one Tick callback and its ordered before and after actions.
@@ -54957,15 +56295,11 @@ private:
             auto step = append_specialization_step(index, result);
             if (!step) return RegionError(std::move(step.error()));
         }
-        if (request.steps.empty() || request.quantum == 0)
-            return RegionError("the region has no slice quantum");
         auto const& representations = result.sample_representations;
         request.sample_representation_count = representations.size();
-        auto const workspace = region_specialization_workspace_size(request);
-        if (!workspace)
-            return RegionError(
-                "the region specialization workspace size overflows");
-        result.workspace_size = *workspace;
+        auto prepared = prepare_region_specialization_request(request);
+        if (!prepared) return RegionError(std::move(prepared.error()));
+        result.workspace_size = prepared->workspace_size;
         return result;
     }
 
@@ -54976,8 +56310,11 @@ private:
     };
 
     struct SpecializationStructureGroup {
+        std::string const* structure;
         std::string first_value_key;
+        std::size_t first = 0;
         bool several_values = false;
+        std::optional<RegionSpecializationCode> code{};
     };
 
     struct SpecializationCandidates {
@@ -54997,7 +56334,11 @@ private:
         auto const [group, inserted] = candidates.structure_groups.try_emplace(
             std::move(structure), candidates.groups.size());
         if (inserted) {
-            candidates.groups.push_back({std::move(values)});
+            candidates.groups.push_back({
+                .structure = &group->first,
+                .first_value_key = std::move(values),
+                .first = candidates.ordered.size(),
+            });
             return group->second;
         }
         auto& recorded = candidates.groups[group->second];
@@ -55011,7 +56352,7 @@ private:
     void prepare_specialization_candidate(
         std::size_t index, SpecializationCandidates& candidates)
     {
-        auto const& region = plan_.execution.regions[index];
+        auto const& region = plan_.execution.regions()[index];
         auto const count = region.primitive_steps.size();
         if (count == 0 || (!region.cyclic && count != 1)) return;
         auto planned = plan_region_specialization(region);
@@ -55019,15 +56360,12 @@ private:
             specializations_->region_kept_on_interpreter(planned.error());
             return;
         }
-        auto keys = region_grouping_keys(planned->request);
-        if (!keys) {
-            specializations_->region_kept_on_interpreter(
-                "the specialization request is incomplete");
-            return;
-        }
+        PreparedRegionSpecializationRequest const prepared{
+            planned->request, planned->workspace_size};
+        auto keys = region_grouping_keys(prepared);
         auto group = specialization_group(
-            candidates, std::move(keys->structure),
-            std::move(keys->immutable_values));
+            candidates, std::move(keys.structure),
+            std::move(keys.immutable_values));
         candidates.ordered.push_back({index, std::move(*planned), group});
     }
 
@@ -55046,20 +56384,50 @@ private:
         workspace = std::max(workspace, region.workspace_size);
     }
 
-    /// Compile and install a region after choosing constant or shared code.
-    /// @param candidate Region and complete ordered code request.
-    /// @param shared Use runtime values for differing tuples of this shape.
-    void install_specialization(SpecializationCandidate& candidate, bool shared)
+    /// Resolve code once per group in first-use order.
+    /// @param candidates Owns grouped requests and receives compiled code.
+    void resolve_specialization_groups(SpecializationCandidates& candidates)
     {
-        auto& planned = candidate.planned;
-        if (shared) clear_specialization_constants(planned.request);
-        auto code = specializations_->region_specialization(planned.request);
+        for (std::size_t i = 0; i < candidates.ordered.size(); ++i) {
+            auto& candidate = candidates.ordered[i];
+            auto& group = candidates.groups[candidate.group];
+            resolve_group_use(group, candidate.planned, i);
+        }
+    }
+
+    /// Resolve the first use of a group or update recency of its existing code.
+    /// @param group Owns the selected constants and the shared code result.
+    /// @param planned Checked request used if the group still needs code.
+    /// @param index Position of this request in the root's region inventory.
+    void resolve_group_use(SpecializationStructureGroup& group,
+        PlannedRegionSpecialization& planned, std::size_t index)
+    {
+        auto& provider = *specializations_;
+        if (group.first != index)
+            return provider.region_specialization_reused(group.code);
+        auto& request = planned.request;
+        if (group.several_values) clear_specialization_constants(request);
+        std::string_view values;
+        if (!group.several_values) values = group.first_value_key;
+        auto key = region_code_key(*group.structure, values);
+        PreparedRegionSpecializationRequest const prepared{
+            request, planned.workspace_size};
+        group.code = provider.region_specialization(prepared, std::move(key));
+    }
+
+    /// Bind one region to shared code using its own storage and cursors.
+    /// @param candidate Region and its actual addresses and workspace needs.
+    /// @param code The group's resolution, empty on interpreter fallback.
+    void install_specialization(SpecializationCandidate& candidate,
+        std::optional<RegionSpecializationCode> const& code)
+    {
         if (!code || !code->function) return;
+        auto& planned = candidate.planned;
         reserve_specialization_workspace(planned);
         auto& region = plan_.regions[candidate.region];
         region.specialization = RootRegionSpecialization{
             .function = code->function,
-            .lifetime = std::move(code->lifetime),
+            .lifetime = code->lifetime,
             .steps = std::move(planned.steps),
             .begin_cursors = std::move(planned.begin_cursors),
             .sample_representations = std::move(planned.sample_representations),
@@ -55076,64 +56444,46 @@ private:
             step.immutable_inputs.clear();
     }
 
-    /// Record the unique region responsible for every scheduled step.
-    std::vector<std::size_t> index_specialization_regions() const
+    /// Assign each ready group its final dispatch after native code is known.
+    /// @param index Ready group in the compiled root.
+    void bind_specialized_ready_group(std::size_t index)
     {
-        auto const& execution = plan_.execution;
-        auto const count = execution.primitive_steps.size();
-        std::vector<std::size_t> result(count, no_index);
-        for (std::size_t index = 0; index < execution.regions.size(); ++index)
-            index_specialization_steps(result, execution.regions[index], index);
-        return result;
-    }
-
-    /// Fill the step-to-region index for one scheduled region.
-    /// @param index Step-to-region map with one entry per execution step.
-    /// @param region Owns the list of primitive steps in the region.
-    /// @param position Region index in the execution plan.
-    static void index_specialization_steps(
-        std::vector<std::size_t>& index,
-        detail::ExecutionRegionPlan const& region, std::size_t position)
-    {
-        for (auto const step : region.primitive_steps)
-            if (step < index.size()) index[step] = position;
-    }
-
-    /// Replace each specialized acyclic step with the installed region.
-    /// @param group Owns interpreted steps and specialized region indices.
-    /// @param regions Maps each scheduled step to its own region.
-    void bind_specialized_acyclic_group(
-        auto& group, std::span<std::size_t const> regions)
-    {
+        auto& group = plan_.execution.ready_groups[index];
+        if (!group.cyclic_regions.empty()) {
+            group.run_independent_regions = std::ranges::any_of(
+                group.cyclic_regions, [this](std::size_t region) {
+                    return plan_.regions[region].specialization.has_value();
+                });
+            return;
+        }
+        auto& acyclic = plan_.acyclic_groups[index];
+        auto const& steps = plan_.execution.primitive_steps;
         auto const specialized = [&](std::size_t step) {
-            auto const region = regions[step];
-            if (region == no_index) return false;
-            if (plan_.execution.regions[region].cyclic) return false;
+            auto const region = steps[step].region;
             if (!plan_.regions[region].specialization) return false;
-            group.specialized_regions.push_back(region);
+            acyclic.specialized_regions.push_back(region);
             return true;
         };
-        std::erase_if(group.interpreted_steps, specialized);
+        std::erase_if(acyclic.interpreted_steps, specialized);
     }
 
-    /// Select regions, compile each request, then update acyclic groups.
+    /// Select regions, compile each request, then finalize ready dispatch.
     /// Repeated structure with one tuple can fold constants. Structures with
     /// several different tuples share code that reads the existing bindings.
     void build_region_specializations()
     {
         if (!specializations_) return;
         SpecializationCandidates candidates;
-        auto const count = plan_.execution.regions.size();
+        auto const count = plan_.execution.regions().size();
         for (std::size_t index = 0; index < count; ++index)
             prepare_specialization_candidate(index, candidates);
-        for (auto& candidate : candidates.ordered) {
-            auto const group = candidate.group;
-            auto const shared = candidates.groups[group].several_values;
-            install_specialization(candidate, shared);
-        }
-        auto const regions = index_specialization_regions();
-        for (auto& group : plan_.acyclic_groups)
-            bind_specialized_acyclic_group(group, regions);
+        resolve_specialization_groups(candidates);
+        for (auto& candidate : candidates.ordered)
+            install_specialization(
+                candidate, candidates.groups[candidate.group].code);
+        auto const groups = plan_.execution.ready_groups.size();
+        for (std::size_t index = 0; index < groups; ++index)
+            bind_specialized_ready_group(index);
     }
 
     /// Mark the primitives whose static bindings come from specialization.
@@ -55160,11 +56510,12 @@ private:
     /// Extend the last template copy if it reaches the next binding's start.
     /// @param begin First byte of the next binding in root scratch.
     /// @param end Exclusive end of that binding in root scratch.
-    void append_binding_template_copy(std::size_t begin, std::size_t end)
+    /// @param copies Target list of coalesced template ranges.
+    void append_binding_template_copy(std::size_t begin, std::size_t end,
+        std::vector<BindingTemplateCopy>& copies)
     {
         if (begin >= end) return;
         auto const start = begin - plan_.binding_offset;
-        auto& copies = plan_.binding_template_copies;
         auto* previous = copies.empty() ? nullptr : &copies.back();
         auto const adjacent = previous
             && previous->scratch_offset + previous->size == begin
@@ -55177,9 +56528,58 @@ private:
             .size = end - begin});
     }
 
+    /// Assign the compiled pointer ranges and operation operands to one part.
+    /// @param preparations Receives pointer and representation ranges.
+    /// @param early Per-primitive membership in the early part.
+    /// @param select_early Select which side of the split to prepare.
+    void plan_part_preparation(RootPartPreparation& preparations,
+        std::vector<bool> const& early, bool select_early)
+    {
+        RootPartRepresentationUses uses(plan_);
+        auto const pointers = std::span{plan_.binding_pointers};
+        for (std::size_t index = 0; index < early.size(); ++index) {
+            if (!primitive_ready_[index]) continue;
+            if (early[index] != select_early) continue;
+            auto const [begin, count] = primitive_pointer_ranges_[index];
+            append_tick_range(preparations.pointers, begin, count);
+            uses.include_pointers(pointers.subspan(begin, count));
+            uses.include_staged_inputs(index);
+        }
+        append_part_state_pointers(preparations.pointers, early, select_early);
+        uses.include_groups(select_early);
+        uses.store_ranges(preparations);
+    }
+
+    /// Keep state pointer patches in complete-root execution order.
+    /// @param ranges Receives coalesced index ranges into the patch table.
+    /// @param early Per-primitive membership in the early part.
+    /// @param select_early Select which side of the split to prepare.
+    void append_part_state_pointers(
+        std::vector<TickInvocationSlotRange>& ranges,
+        std::vector<bool> const& early, bool select_early) const
+    {
+        for (auto const& step : plan_.steps) {
+            auto const index = step.primitive;
+            if (early[index] != select_early) continue;
+            auto const patch = primitive_state_pointers_[index];
+            if (patch != no_index) append_tick_range(ranges, patch, 1);
+        }
+    }
+
+    /// Prepare the complete root and any available early/foreground parts.
+    /// @param early Per-primitive membership in the early part.
+    void prepare_root_parts(std::vector<bool> const& early)
+    {
+        build_binding_template_copies(early);
+        if (plan_.first_foreground_group == 0) return;
+        plan_part_preparation(plan_.early_preparation, early, true);
+        plan_part_preparation(plan_.foreground_preparation, early, false);
+    }
+
     /// Copy root template ranges only for executed interpreter primitives.
     /// Adjacent ranges share one copy. Native regions use their own templates.
-    void build_binding_template_copies()
+    /// @param early Which executed primitives belong to the early part.
+    void build_binding_template_copies(std::vector<bool> const& early)
     {
         std::vector<std::uint8_t> specialized(plan_.primitives.size());
         mark_specialized_bindings(specialized);
@@ -55187,8 +56587,14 @@ private:
             if (!primitive_ready_[index] || specialized[index]) continue;
             auto const& primitive = plan_.primitives[index];
             auto const begin = primitive.sample_inputs_offset;
-            auto const end = primitive.context_offset + sizeof(ReflectedNodeTickContext);
-            append_binding_template_copy(begin, end);
+            auto const size = sizeof(ReflectedNodeTickContext);
+            auto const end = primitive.context_offset + size;
+            append_binding_template_copy(
+                begin, end, plan_.binding_template_copies);
+            if (plan_.first_foreground_group == 0) continue;
+            auto& part = early[index] ? plan_.early_preparation
+                                      : plan_.foreground_preparation;
+            append_binding_template_copy(begin, end, part.template_copies);
         }
     }
 
@@ -55447,7 +56853,98 @@ std::size_t independent_early_frames(RealtimeRootPlan const& root,
     return frames;
 }
 
+/// Resolve one configured pointer without embedding a process address.
+/// @param relocation Immutable bytes, retained global, or null pointer.
+/// @param bound Owns references to configured immutable bytes.
+/// @param roots Supplies resolved retained global addresses.
+std::expected<void const*, std::string> configuration_pointer(
+    detail::NodeConfigurationRelocationPlan const& relocation,
+    RootNodeConfiguration& bound, RealtimeRootInputs const& roots)
+{
+    if (relocation.immutable_data) {
+        auto const& immutable = relocation.immutable_data;
+        bound.immutable_data.push_back(immutable);
+        auto const& storage = immutable->storage;
+        auto const* data = static_cast<std::byte const*>(storage.get());
+        return data + relocation.addend;
+    }
+    if (relocation.retained_global_symbol.empty()) return nullptr;
+    auto const& globals = roots.retained_globals;
+    auto const found = globals.find(relocation.retained_global_symbol);
+    if (found == globals.end())
+        return invalid(
+            "planned node configuration relocation references"
+            " an unavailable retained global");
+    auto const* address = static_cast<std::byte const*>(found->second);
+    return address + relocation.addend;
+}
+
+/// Populate configured pointers while checking order and byte bounds.
+/// @param config Owns authored data and validated pointer relocations.
+/// @param bound Owns the aligned copy and immutable-pointer lifetimes.
+/// @param roots Supplies resolved retained global addresses.
+Checked relocate_node_data(
+    detail::NodeConfigurationPlan const& config, RootNodeConfiguration& bound,
+    RealtimeRootInputs const& roots)
+{
+    std::size_t cursor = 0;
+    auto const size = config.bytes.size();
+    constexpr auto invalid_offset =
+        "planned node configuration relocation is outside configuration bytes";
+    for (auto const& relocation : config.relocations) {
+        auto const offset = relocation.byte_offset;
+        auto const fits = byte_extent_fits(size, offset, sizeof(void*));
+        if (offset < cursor || !fits) return invalid(invalid_offset);
+        auto pointer = configuration_pointer(relocation, bound, roots);
+        if (!pointer) return invalid(std::move(pointer.error()));
+        auto* destination = bound.bytes.data() + offset;
+        std::memcpy(destination, &*pointer, sizeof(*pointer));
+        cursor = offset + sizeof(void*);
+    }
+    return {};
+}
+
+/// Copy and relocate one node configuration for both Tick roots.
+/// @param config Declared node bytes, alignment, and pointer relocations.
+/// @param roots Supplies resolved retained global addresses.
+std::expected<RootNodeConfiguration, std::string>
+prepare_node_configuration(
+    detail::NodeConfigurationPlan const& config,
+    RealtimeRootInputs const& roots)
+{
+    if (!std::has_single_bit(config.alignment))
+        return invalid(
+            "GraphJit node configuration alignment is not a power of two");
+    auto const size = config.bytes.size();
+    RootNodeConfiguration bound{.bytes = AlignedBytes(size, config.alignment)};
+    if (size != 0) std::memcpy(bound.bytes.data(), config.bytes.data(), size);
+    auto relocated = relocate_node_data(config, bound, roots);
+    if (!relocated) return std::unexpected(std::move(relocated.error()));
+    return bound;
+}
+
 } // namespace
+
+/// Prepare the immutable configuration inventory shared by the Tick roots.
+/// @param plan Owns all node declarations in primitive order.
+/// @param roots Receives relocated bytes and the storage they reference.
+std::expected<void, std::string> prepare_root_configurations(
+    detail::LoweringPlan const& plan, RealtimeRootInputs& roots)
+{
+    auto bound = std::make_shared<std::vector<RootNodeConfiguration>>();
+    auto const& nodes = plan.configurations.nodes;
+    bound->resize(nodes.size());
+    constexpr auto missing = "GraphJit Tick schedule lost its configuration";
+    for (auto const& step : plan.realtime.execution.primitive_steps) {
+        auto const index = step.configuration_index;
+        if (index >= nodes.size()) return invalid(missing);
+        auto config = prepare_node_configuration(nodes[index], roots);
+        if (!config) return std::unexpected(std::move(config.error()));
+        (*bound)[index] = std::move(*config);
+    }
+    roots.node_configurations = std::move(bound);
+    return {};
+}
 
 /// Build a checked runtime root plan from the selected execution and storage.
 /// @param shared Supplies analysis, imports and immutable node declarations.
@@ -55458,10 +56955,11 @@ std::expected<std::shared_ptr<RealtimeRootPlan const>, std::string>
 build_realtime_root_plan(
     detail::LoweringPlan const& shared,
     detail::RealtimeRootLowering&& selected,
-    RealtimeRootInputs const& root_inputs,
+    RealtimeRootInputs& root_inputs,
     RegionSpecializationProvider* specializations)
 {
     auto root = std::make_shared<RealtimeRootPlan>();
+    root->node_configurations = root_inputs.node_configurations;
     root->sample_ports = std::move(selected.ports.sample_ports);
     root->event_ports = std::move(selected.ports.event_ports);
     root->execution = std::move(selected.execution);
@@ -55476,10 +56974,10 @@ build_realtime_root_plan(
     root->independent_early_frames = independent_early_frames(*root, shared, root_inputs.block_size);
     root->primitive_activity = std::move(selected.primitive_activity);
     root->activity_frontiers = std::move(selected.activity_frontiers);
-    if (auto built = RootPlanBuilder(shared, *root, root_inputs, specializations).build();
-        !built) {
-        return std::unexpected(std::move(built.error()));
-    }
+    RootPlanBuilder builder(shared, *root, root_inputs, specializations);
+    auto built = builder.build();
+    if (!built) return std::unexpected(std::move(built.error()));
+    root->immutable_storage = root_inputs.immutable_buffers.storage();
     return std::shared_ptr<RealtimeRootPlan const>(std::move(root));
 }
 } // namespace iv::graph_jit
@@ -55697,9 +57195,7 @@ std::uint64_t pace_begin_index(
     std::int32_t pace_exponent,
     GlobalIndex callback_index) noexcept
 {
-    auto const& cursors = frame.plan.sample_ports.storage.sequential_pace_cursors;
-    std::size_t cursor = 0;
-    while (cursors[cursor].absolute_pace_exponent != pace_exponent) ++cursor;
+    auto const cursor = pace_cursor(frame.plan, pace_exponent);
     return sequential_begin_index(frame, cursor, pace_exponent, callback_index);
 }
 
@@ -56986,9 +58482,10 @@ void capture_observation_state(RootFrame& frame, std::size_t probe) noexcept
 void mark_continuous_write(
     RootFrame& frame, std::size_t representation) noexcept
 {
-    if (frame.plan.tracks_activity) {
-        ++frame.sample_representation_epochs[representation];
-    }
+    auto const& slots = frame.plan.activity_slots.sample;
+    if (slots.empty()) return;
+    auto const slot = slots[representation];
+    if (slot != no_index) ++frame.sample_representation_epochs[slot];
 }
 
 /// Mark an Event sequence as written in this invocation.
@@ -56996,9 +58493,10 @@ void mark_continuous_write(
 /// @param representation Event sequence whose contents may have changed.
 void mark_event_write(RootFrame& frame, std::size_t representation) noexcept
 {
-    if (frame.plan.tracks_activity) {
-        ++frame.event_representation_epochs[representation];
-    }
+    auto const& slots = frame.plan.activity_slots.event;
+    if (slots.empty()) return;
+    auto const slot = slots[representation];
+    if (slot != no_index) ++frame.event_representation_epochs[slot];
 }
 
 class RootCallbackOperations {
@@ -57193,20 +58691,48 @@ std::byte* binding_storage_base(
     std::unreachable();
 }
 
-/// Build the invocation's binding records from fixed bytes and live addresses.
-/// @param frame The root scratch area and its resolved storage addresses.
-void initialize_bindings(RootFrame& frame) noexcept
+/// Select the split plan for a Tick part, when it uses one.
+/// @param plan Holds the complete root and both split preparations.
+/// @param part The part that will execute in this invocation.
+RootPartPreparation const* part_preparation(RealtimeRootPlan const& plan,
+    TickRootPart part) noexcept
 {
-    auto const& plan = frame.plan;
-    for (auto const& copy : plan.binding_template_copies) {
-        std::memcpy(frame.scratch + copy.scratch_offset,
-            plan.binding_template.data() + copy.template_offset, copy.size);
-    }
-    for (auto const& pointer : plan.binding_pointers) {
+    if (part == TickRootPart::complete) return nullptr;
+    if (plan.first_foreground_group == 0) return nullptr;
+    if (part == TickRootPart::early) return &plan.early_preparation;
+    return &plan.foreground_preparation;
+}
+
+/// Apply the reflected pointer patches shared by one or more callbacks.
+/// @param frame The root stack with resolved representation addresses.
+/// @param pointers Patch records that are active for this invocation.
+void patch_binding_pointers(RootFrame& frame,
+    std::span<BindingPointer const> pointers) noexcept
+{
+    for (auto const& pointer : pointers) {
         auto* address = binding_storage_base(frame, pointer);
         store_raw(frame.scratch, pointer.field_offset,
             address + pointer.byte_offset);
     }
+}
+
+/// Build the invocation's binding records from fixed bytes and live addresses.
+/// @param frame The root scratch area and its resolved storage addresses.
+/// @param part Which set of callbacks the current invocation will run.
+void initialize_bindings(RootFrame& frame, TickRootPart part) noexcept
+{
+    auto const& plan = frame.plan;
+    auto const* selected = part_preparation(plan, part);
+    auto const& copies = selected
+        ? selected->template_copies : plan.binding_template_copies;
+    for (auto const& copy : copies) {
+        std::memcpy(frame.scratch + copy.scratch_offset,
+            plan.binding_template.data() + copy.template_offset, copy.size);
+    }
+    auto const pointers = std::span{plan.binding_pointers};
+    if (!selected) return patch_binding_pointers(frame, pointers);
+    for (auto const [begin, count] : selected->pointers)
+        patch_binding_pointers(frame, pointers.subspan(begin, count));
 }
 
 /// Return the address of one value in an invocation-supplied channel ring.
@@ -58380,8 +59906,9 @@ private:
     {
         auto const& frontier = frame_.plan.activity_frontiers[frontier_index];
         auto const id = frontier.representation;
+        auto const& slots = frame_.plan.activity_slots.sample;
         auto const epoch = id == detail::no_sample_representation
-            ? std::size_t{0} : frame_.sample_representation_epochs[id];
+            ? std::size_t{0} : frame_.sample_representation_epochs[slots[id]];
         auto& summary = frame_.continuous_activity_summaries[frontier_index];
         if (current(summary, epoch)) return summary.flags;
         auto* base = frame_.storage_base;
@@ -58435,18 +59962,14 @@ private:
 
     /// Check an Event input, sharing the result for stable representations.
     /// @param port The callback's declared Event input index.
-    /// @param storage The input's representation when it has one in the root.
-    bool event_empty(std::size_t port, std::optional<std::size_t> storage)
-        const noexcept
+    /// @param slot Compact summary slot or no_index for uncached inputs.
+    bool event_empty(std::size_t port, std::size_t slot) const noexcept
     {
-        auto const& primitive = frame_.plan.primitives[primitive_];
         auto const* binding = &context_.event_input_bindings.data()[port];
         auto const is_empty = detail::iv_graph_jit_event_input_is_empty;
-        if (primitive.slot_supplied_event_inputs[port] || !storage) {
-            return is_empty(binding, index_, count_);
-        }
-        auto const epoch = frame_.event_representation_epochs[*storage];
-        auto& summary = frame_.event_activity_summaries[*storage];
+        if (slot == no_index) return is_empty(binding, index_, count_);
+        auto const epoch = frame_.event_representation_epochs[slot];
+        auto& summary = frame_.event_activity_summaries[slot];
         if (current(summary, epoch)) return summary.empty;
         auto const empty = is_empty(binding, index_, count_);
         summary = {true, epoch, index_, count_, empty};
@@ -58456,10 +59979,11 @@ private:
     /// Treat any Event input with a current event as changed and nonconstant.
     InputActivity event_inputs() const noexcept
     {
-        auto const& plan = frame_.plan.event_ports.primitives[primitive_];
+        auto const& node = frame_.plan.primitives[primitive_];
+        auto const& inputs = node.event_input_activity;
         InputActivity activity;
-        for (std::size_t port = 0; port < plan.inputs.size(); ++port) {
-            auto const empty = event_empty(port, plan.inputs[port].storage);
+        for (std::size_t port = 0; port < inputs.size(); ++port) {
+            auto const empty = event_empty(port, inputs[port]);
             activity.include({empty, empty});
         }
         return activity;
@@ -58657,12 +60181,10 @@ void mark_primitive_outputs(RootFrame& frame, RootPrimitive const& primitive)
     noexcept
 {
     if (!frame.plan.tracks_activity) return;
-    for (auto const representation : primitive.output_sample_representations) {
-        ++frame.sample_representation_epochs[representation];
-    }
-    for (auto const representation : primitive.output_event_representations) {
-        ++frame.event_representation_epochs[representation];
-    }
+    for (auto const slot : primitive.sample_activity_writes)
+        ++frame.sample_representation_epochs[slot];
+    for (auto const slot : primitive.event_activity_writes)
+        ++frame.event_representation_epochs[slot];
 }
 
 /// Give capture sinks the outputs and disposition of one authored callback.
@@ -58732,7 +60254,7 @@ void invoke_with_activity(RootFrame& frame, std::size_t primitive_index,
     auto const& primitive = frame.plan.primitives[primitive_index];
     auto const index = window.begin;
     auto const count = window.extent;
-    auto const* data = primitive.node_data.data();
+    auto const* data = primitive.node_data;
     auto const& callbacks = primitive.callbacks;
     auto const decision = decide_primitive_activity(
         frame, primitive_index, context, index, count);
@@ -58768,7 +60290,7 @@ void invoke_primitive(
     if (frame.plan.tracks_activity) {
         invoke_with_activity(frame, primitive_index, context, window);
     } else {
-        primitive.callbacks.tick_block(primitive.node_data.data(), context,
+        primitive.callbacks.tick_block(primitive.node_data, context,
             index, count);
     }
     publish_callback_outputs(frame, primitive, window, captures);
@@ -58879,7 +60401,7 @@ private:
         auto const& primitive = frame_.plan.primitives[id];
         auto const& context = prepare_invocation(frame_, id, index, count,
             index, count);
-        return {primitive.node_data.data(), context, index, count};
+        return {primitive.node_data, context, index, count};
     }
 
     /// Append a Tick or skip lane and retain facts for the dormancy update.
@@ -59051,7 +60573,7 @@ RegionSpecializationStep specialized_step(RootFrame const& frame,
     auto const& primitive = frame.plan.primitives[step.primitive];
     auto const* address = frame.scratch + primitive.context_offset;
     return {
-        .node_data = primitive.node_data.data(),
+        .node_data = primitive.node_data,
         .context = reinterpret_cast<ReflectedNodeTickContext const*>(address),
         .operations_before = step.before.empty() ? nullptr : &step.before,
         .operations_after = step.after.empty() ? nullptr : &step.after,
@@ -59234,8 +60756,8 @@ void bind_activity_frame(RootFrame& frame) noexcept
     frame.tick_lanes = frame_array<ReflectedNodeTickBatchLane>(
         scratch, layout.tick_lanes, lanes);
     if (!plan.tracks_activity) return;
-    auto const samples = frame.sample_representations.size();
-    auto const events = frame.event_representations.size();
+    auto const samples = plan.activity_slots.sample_count;
+    auto const events = plan.activity_slots.event_count;
     auto const frontiers = plan.activity_frontiers.size();
     frame.sample_representation_epochs = frame_array<std::size_t>(
         scratch, layout.sample_epochs, samples);
@@ -59297,6 +60819,20 @@ void bind_frame_addresses(
                                         frame.storage_base, frame.scratch);
 }
 
+/// Bind the representations used only in the current part of split Tick.
+/// @param frame Supplies the bases for addresses local to this call.
+/// @param addresses Compiled location of each possible representation.
+/// @param result Pointer slots indexed by the complete representation table.
+/// @param ranges Contiguous representation indices used by this part.
+void bind_part_addresses(RootFrame& frame,
+    std::span<RootAddress const> addresses, std::span<std::byte*> result,
+    std::span<TickInvocationSlotRange const> ranges) noexcept
+{
+    for (auto const [begin, count] : ranges)
+        bind_frame_addresses(frame, addresses.subspan(begin, count),
+                             result.subspan(begin, count));
+}
+
 /// Use shared scratch bytes for representations crossing a split invocation.
 /// @param frame Invocation view to bind to the shared storage.
 /// @param transfer Caller-owned buffer shared by early and foreground Tick.
@@ -59328,9 +60864,18 @@ void prepare_root_frame(RootFrame& frame, TickRootPart part,
     bind_specialization_frame(frame);
     reset_activity_frame(frame);
     auto const& plan = frame.plan;
-    bind_frame_addresses(frame, plan.sample_addresses, frame.sample_representations);
-    bind_frame_addresses(frame, plan.event_addresses, frame.event_representations);
-    if (part != TickRootPart::complete) bind_crossing_representations(frame, transfer);
+    auto const* selected = part_preparation(plan, part);
+    auto const samples = frame.sample_representations;
+    auto const events = frame.event_representations;
+    if (selected) {
+        bind_part_addresses(
+            frame, plan.sample_addresses, samples, selected->sample_addresses);
+        bind_part_addresses(
+            frame, plan.event_addresses, events, selected->event_addresses);
+        return bind_crossing_representations(frame, transfer);
+    }
+    bind_frame_addresses(frame, plan.sample_addresses, samples);
+    bind_frame_addresses(frame, plan.event_addresses, events);
 }
 
 /// Load the committed producer extents and pace cursors into stack storage.
@@ -59477,18 +61022,6 @@ void execute_region_operations(
     }
 }
 
-/// Check whether independent regions include any specialized code.
-/// @param plan Compiled root with optional native code per region.
-/// @param regions Ready group's independent cyclic region indices.
-bool has_specialized_region(RealtimeRootPlan const& plan,
-                            std::span<std::size_t const> regions) noexcept
-{
-    auto specialized = [&](std::size_t index) {
-        return plan.regions[index].specialization.has_value();
-    };
-    return std::ranges::any_of(regions, specialized);
-}
-
 /// Execute one cyclic region when a neighboring region uses specialization.
 /// @param frame Prepared invocation state for the region.
 /// @param index GraphJit region index in the ready group.
@@ -59503,7 +61036,7 @@ void execute_region_on_its_own(RootFrame& frame, std::size_t index,
                                   block.begin, block.values);
         return;
     }
-    auto const& region = plan.execution.regions[index];
+    auto const& region = plan.execution.regions()[index];
     run_region_slices(frame, region, block.begin, block.values);
 }
 
@@ -59545,7 +61078,8 @@ void execute_cyclic_slices(
     RootFrame& frame, detail::ExecutionReadyGroupPlan const& group,
     TickBlockExtent block) noexcept
 {
-    auto const& first = frame.plan.execution.regions[group.cyclic_regions.front()];
+    auto const first_index = group.cyclic_regions.front();
+    auto const& first = frame.plan.execution.regions()[first_index];
     auto const quantum = first.maximum_block_size;
     for (std::size_t offset = 0; offset < block.values; offset += quantum) {
         TickBlockExtent const slice{
@@ -59576,7 +61110,7 @@ void execute_cyclic_group(
 {
     auto const& regions = group.cyclic_regions;
     execute_region_operations(frame, regions, block, true);
-    if (has_specialized_region(frame.plan, regions))
+    if (group.run_independent_regions)
         execute_independent_regions(frame, regions, block);
     else execute_cyclic_slices(frame, group, block);
     execute_region_operations(frame, regions, block, false);
@@ -59605,15 +61139,14 @@ void execute_ready_groups(RootFrame& frame, TickRootPart part,
 /// Advance the producer's editable extent after executing a Tick block.
 /// @param frame Source extent from the start of the current invocation.
 /// @param index Index of the extent storage record in the root.
-/// @param block Range to project to the producer's sample rate.
+/// @param values Number of Sequential values completed at this pace.
 /// @param early Receives speculative positions when this is early execution.
 void commit_authored_extent(RootFrame const& frame, std::size_t index,
-    TickBlockExtent block, EarlyTickPositions const* early) noexcept
+    std::size_t values, EarlyTickPositions const* early) noexcept
 {
     auto const& extent = frame.plan.sample_ports.storage.producer_authored_extents[index];
     auto const limit = extent.maximum_revision_frames;
     auto const current = std::min(frame.producer_authored_extents[index], limit);
-    auto const values = block.projected(extent.absolute_pace_exponent);
     auto const next = current + std::min(values, limit - current);
     if (early) early->authored_extents[index] = next;
     else store_raw<std::size_t>(frame.storage_base, extent.storage_offset, next);
@@ -59622,16 +61155,28 @@ void commit_authored_extent(RootFrame const& frame, std::size_t index,
 /// Advance one cursor on its own lattice after consuming the block.
 /// @param frame Position from the start of the current invocation.
 /// @param index Index of the pace cursor record within the root.
-/// @param block Project range to count in the cursor's pace.
+/// @param values Number of Sequential values completed at this pace.
 /// @param early Receives speculative positions when this is early execution.
 void commit_pace_cursor(RootFrame const& frame, std::size_t index,
-    TickBlockExtent block, EarlyTickPositions const* early) noexcept
+    std::size_t values, EarlyTickPositions const* early) noexcept
 {
     auto const& cursor = frame.plan.sample_ports.storage.sequential_pace_cursors[index];
-    auto const values = block.projected(cursor.absolute_pace_exponent);
     auto const next = frame.sequential_pace_cursors[index] + values;
     if (early) early->pace_indices[index] = next;
     else store_raw<std::uint64_t>(frame.storage_base, cursor.storage_offset, next);
+}
+
+/// Advance a pace and its producer extents using the same projection.
+/// @param frame Initial cursor state and persistent addresses.
+/// @param index Cursor whose pace and producer counters advance.
+/// @param values Number of Sequential positions executed at this pace.
+/// @param early Optional worker-owned positions to commit into.
+void commit_pace_positions(RootFrame const& frame, std::size_t index,
+    std::size_t values, EarlyTickPositions const* early) noexcept
+{
+    for (auto const extent : frame.plan.extents_by_cursor[index])
+        commit_authored_extent(frame, extent, values, early);
+    commit_pace_cursor(frame, index, values, early);
 }
 
 /// Resume later invocations after the values processed by the current root.
@@ -59643,10 +61188,11 @@ void commit_tick_positions(RootFrame const& frame, TickBlockExtent block,
                            EarlyTickPositions const* early) noexcept
 {
     auto const& storage = frame.plan.sample_ports.storage;
-    for (std::size_t i = 0; i < storage.producer_authored_extents.size(); ++i)
-        commit_authored_extent(frame, i, block, early);
-    for (std::size_t i = 0; i < storage.sequential_pace_cursors.size(); ++i)
-        commit_pace_cursor(frame, i, block, early);
+    auto const& cursors = storage.sequential_pace_cursors;
+    for (std::size_t i = 0; i < cursors.size(); ++i) {
+        auto const values = block.projected(cursors[i].absolute_pace_exponent);
+        commit_pace_positions(frame, i, values, early);
+    }
 }
 
 /// Prepare, run, and advance one complete or split realtime Tick invocation.
@@ -59677,7 +61223,7 @@ void execute_tick_root_part(RealtimeRootPlan const* root,
     prepare_root_frame(frame, part, transfer);
     load_tick_positions(frame, early);
     latch_manual_controls(frame, part);
-    initialize_bindings(frame);
+    initialize_bindings(frame, part);
     initialize_tick_slots(frame, tick_callbacks(plan, part));
     execute_ready_groups(frame, part, block);
     commit_tick_positions(frame, block, early);
@@ -59785,7 +61331,7 @@ public:
     void text(std::string_view data)
     {
         value(data.size());
-        key_.append(data);
+        if (!data.empty()) key_.append(data);
     }
 
     /// Transfer ownership of the finished binary specialization key.
@@ -60292,16 +61838,12 @@ void write_constants_key(KeyWriter& key,
 /// Serialize the data that determines one specialized step's native code.
 /// @param key Accumulates fields that distinguish reusable native code.
 /// @param step Validated callback, bindings, and storage actions.
-/// @param include_constants Whether to include the immutable input bytes.
-void write_step_key(KeyWriter& key, StepRequest const& step,
-    bool include_constants)
+void write_step_key(KeyWriter& key, StepRequest const& step)
 {
     write_callback_key(key, step);
     write_input_key(key, step);
     write_output_key(key, step);
     write_context_key(key, step);
-    auto const constants = std::span{step.immutable_inputs};
-    write_constants_key(key, include_constants ? constants : constants.first(0));
     key.value(step.begin_indices.size());
     for (auto const& update : step.begin_indices) {
         key.value(update.output);
@@ -60314,9 +61856,7 @@ void write_step_key(KeyWriter& key, StepRequest const& step,
 
 /// Build the reusable comparison key from a validated native request.
 /// @param request Region quantum, operation phase, and callback records.
-/// @param include_constants Whether to include the immutable input bytes.
-std::string make_region_specialization_key(
-    RegionSpecializationRequest const& request, bool include_constants)
+std::string region_structure_key(RegionSpecializationRequest const& request)
 {
     KeyWriter key;
     key.value(request.quantum);
@@ -60324,26 +61864,43 @@ std::string make_region_specialization_key(
     key.value(request.sample_representation_count);
     key.value(request.steps.size());
     for (auto const& step : request.steps) {
-        write_step_key(key, step, include_constants);
+        write_step_key(key, step);
     }
     return std::move(key).take();
 }
 
-/// Assign independent keys for one structure and its particular constants.
-/// @param request Proposed region request with both bindings and values.
-std::optional<RegionGroupingKeys> region_grouping_keys(
-    RegionSpecializationRequest const& request)
+/// Encode the immutable tuples that the region's generated code can embed.
+/// @param request Supplies the immutable inputs in region step order.
+std::string region_values_key(RegionSpecializationRequest const& request)
 {
-    auto const complete = region_specialization_request_is_complete(request);
-    if (!complete) return std::nullopt;
     KeyWriter values;
-    for (auto const& step : request.steps) {
-        write_constants_key(values, step.immutable_inputs);
+    for (std::size_t index = 0; index < request.steps.size(); ++index) {
+        auto const& inputs = request.steps[index].immutable_inputs;
+        if (inputs.empty()) continue;
+        values.value(index);
+        write_constants_key(values, inputs);
     }
-    return RegionGroupingKeys{
-        .structure = make_region_specialization_key(request, false),
-        .immutable_values = std::move(values).take(),
-    };
+    return std::move(values).take();
+}
+
+/// Assign independent keys for one structure and its particular constants.
+/// @param prepared Checked bindings of every scheduled callback.
+RegionGroupingKeys region_grouping_keys(
+    PreparedRegionSpecializationRequest const& prepared)
+{
+    auto const& request = prepared.request;
+    return {region_structure_key(request), region_values_key(request)};
+}
+
+/// Combine the validated structure with the selected immutable bindings.
+/// @param structure The region's runtime binding structure.
+/// @param values Embedded inputs, empty when code reads every input at runtime.
+std::string region_code_key(std::string_view structure, std::string_view values)
+{
+    KeyWriter key;
+    key.text(structure);
+    key.text(values);
+    return std::move(key).take();
 }
 
 } // namespace
@@ -60354,7 +61911,8 @@ std::string
 region_specialization_key(RegionSpecializationRequest const& request)
 {
     if (!region_specialization_request_is_complete(request)) return {};
-    return make_region_specialization_key(request, true);
+    return region_code_key(
+        region_structure_key(request), region_values_key(request));
 }
 
 /// Key the region's code shape while leaving out its immutable values.
@@ -60363,7 +61921,7 @@ std::string region_specialization_structure_key(
     RegionSpecializationRequest const& request)
 {
     if (!region_specialization_request_is_complete(request)) return {};
-    return make_region_specialization_key(request, false);
+    return region_structure_key(request);
 }
 
 /// Measure the workspace needed by the specialization's local bindings.
@@ -61522,20 +63080,46 @@ emit_region_specialization(
     std::string const& function_name,
     std::span<std::string const> tick_blocks)
 {
-    if (!region_specialization_request_is_complete(request)
-        || tick_blocks.size() != request.steps.size()) {
+    auto prepared = prepare_region_specialization_request(request);
+    if (!prepared) return std::unexpected(std::move(prepared.error()));
+    return emit_region_specialization(
+        module, *prepared, function_name, tick_blocks);
+}
+
+/// Validate a region and compute the workspace once for keying and emission.
+/// @param request The proposed region and all its reflected callback bindings.
+std::expected<PreparedRegionSpecializationRequest, std::string>
+prepare_region_specialization_request(
+    RegionSpecializationRequest const& request)
+{
+    if (!region_specialization_request_is_complete(request))
         return std::unexpected(
             "GraphJit region specialization request is incomplete");
-    }
-    auto const required_workspace = region_specialization_workspace_size(request);
-    if (!required_workspace) {
+    auto const size = region_specialization_workspace_size(request);
+    if (!size)
         return std::unexpected(
             "GraphJit region specialization workspace overflows");
-    }
-    if (module.getNamedValue(function_name)) {
+    return PreparedRegionSpecializationRequest{request, *size};
+}
+
+/// Emit native code for a checked region and bind the selected callbacks.
+/// @param module LLVM module that receives the region's new function.
+/// @param prepared Supplies checked bindings and the measured workspace.
+/// @param function_name External name unique within the output module.
+/// @param tick_blocks Imported Tick callback symbol for each region step.
+std::expected<RegionSpecializationWorkspaceContents, std::string>
+emit_region_specialization(llvm::Module& module,
+    PreparedRegionSpecializationRequest const& prepared,
+    std::string const& function_name, std::span<std::string const> tick_blocks)
+{
+    auto const& request = prepared.request;
+    if (tick_blocks.size() != request.steps.size())
+        return std::unexpected(
+            "GraphJit region specialization request is incomplete");
+    if (module.getNamedValue(function_name))
         return std::unexpected("GraphJit region specialization name collides");
-    }
-    RegionFunctionEmitter emitter(module, request, tick_blocks, *required_workspace);
+    RegionFunctionEmitter emitter(
+        module, request, tick_blocks, prepared.workspace_size);
     return emitter.build(function_name);
 }
 
@@ -63032,12 +64616,6 @@ struct StableRealtimePortStateIdHash {
     }
 };
 
-struct LocatedState {
-    std::size_t requirement = 0;
-    std::size_t realization = 0;
-    PortKind kind = PortKind::sample;
-};
-
 struct SampleTargetKey {
     std::size_t storage_offset = 0;
     std::size_t channel = 0;
@@ -63379,49 +64957,110 @@ bool previous_events_available(EventState const& previous)
     return false;
 }
 
-/// Check whether a direct Event target can receive the predecessor's type.
+/// Check whether the callback reads all producers from an indexed Event stream.
+/// @param state Storage view and optional filter for one producer's events.
+bool reads_indexed_event_stream(EventState const& state)
+{
+    return state.retained_storage
+        && state.retained_storage->has_source_indices
+        && !state.retained_source_index;
+}
+
+struct EventWindowInheritance {
+    Inheritance realization;
+    std::optional<EventConversionPlan> conversion{};
+};
+
+/// Resolve the conversion needed for a change of retained Event type.
 /// @param from Event type of the predecessor's stored history.
 /// @param to Event type of the successor's retained history.
-bool can_migrate_event_type(EventTypeId from, EventTypeId to)
+/// @return The conversion, or no plan if the type change is unsupported.
+std::optional<EventConversionPlan> event_type_migration(
+    EventTypeId from, EventTypeId to)
+try {
+    return EventConversionRegistry::plan(from, to);
+} catch (std::exception const&) {
+    return std::nullopt;
+}
+
+/// Select the storage and conversion for a recoverable Event sequence.
+/// @param previous Predecessor providing the old sequence.
+/// @param current Successor with validated persistent Event storage.
+/// @param inherits_events True when the window needs predecessor positions.
+EventWindowInheritance select_event_stream_transfer(EventState const& previous,
+    EventState const& current, bool inherits_events)
 {
-    if (from == to) return true;
-    try {
-        (void)EventConversionRegistry::plan(from, to);
-        return true;
-    } catch (std::exception const&) {
-        return false;
-    }
+    auto const& source = *previous.retained_storage;
+    auto const& target = *current.retained_storage;
+    auto const changes_type = source.type != target.type;
+    auto conversion = std::optional<EventConversionPlan>{};
+    if (changes_type)
+        conversion = event_type_migration(source.type, target.type);
+    if (changes_type && !conversion) return {Inheritance::fresh_state};
+    auto const needs_indices = reads_indexed_event_stream(current)
+        && !source.has_source_indices;
+    if (inherits_events && needs_indices)
+        return {Inheritance::transition_only_storage};
+    return {Inheritance::transfer_to_steady_storage,
+        inherits_events ? std::move(conversion) : std::nullopt};
 }
 
 /// Decide whether Events need a transfer, fresh state, or transition storage.
 /// @param previous Physical history of the matching predecessor Event port.
 /// @param current Destination storage and Event type of the successor port.
-std::expected<Inheritance, std::string>
-select_event_inherited_state_realization(
-    EventState const& previous, EventState const& current)
+/// @param window Aligned extent and initial storage for any fresh positions.
+/// @param input True when input alignment already selected a fresh window.
+std::expected<EventWindowInheritance, std::string>
+select_event_inherited_state_realization(EventState const& previous,
+    EventState const& current, RealtimePortStateTransition const& window,
+    bool input)
 {
+    using Decision = EventWindowInheritance;
+    auto const inherits = window.inherited_begin != window.inherited_end;
+    if (input && !inherits) return Decision{window.inherited_state_realization};
     if (!previous_events_available(previous))
-        return Inheritance::predecessor_state_unavailable;
+        return Decision{Inheritance::predecessor_state_unavailable};
     if (previous.retained_access == EventAccess::immutable_empty)
-        return Inheritance::already_represented;
+        return Decision{Inheritance::already_represented};
     if (current.retained_access != EventAccess::direct
         && current.retained_access != EventAccess::indexed_merged_source)
-        return Inheritance::transition_only_storage;
+        return Decision{Inheritance::transition_only_storage};
     if (!has_persistent_event_history(current))
         return std::unexpected(
             "successor event state has no recoverable persistent view");
-    auto const from = previous.retained_storage->type;
-    auto const to = current.retained_storage->type;
-    return can_migrate_event_type(from, to)
-        ? Inheritance::transfer_to_steady_storage : Inheritance::fresh_state;
+    return select_event_stream_transfer(previous, current, inherits);
 }
 
-using StableStateIndex = std::unordered_map<
-    StableRealtimePortStateId,
-    LocatedState,
-    StableRealtimePortStateIdHash>;
+using EventWindowConversions = std::unordered_map<
+    std::size_t, EventConversionPlan>;
 
-using StateLocations = std::vector<std::optional<LocatedState>>;
+struct StableStateKey {
+    StableRealtimePortStateId const& identity;
+
+    /// Match two borrowed identities by their stable port fields.
+    /// @param other Identity from either generation's requirements.
+    bool operator==(StableStateKey other) const
+    {
+        return identity == other.identity;
+    }
+};
+
+struct StableStateKeyHash {
+    /// Hash a borrowed identity using the stable port identity policy.
+    /// @param key Identity in the generation's live requirement array.
+    std::size_t operator()(StableStateKey key) const
+    {
+        return StableRealtimePortStateIdHash{}(key.identity);
+    }
+};
+
+using StableStateIndex = std::unordered_map<
+    StableStateKey, LocatedState, StableStateKeyHash>;
+
+struct PredecessorStateIndex {
+    StableStateIndex states;
+};
+
 using Requirement = RealtimePortStateRequirement;
 
 /// Confirm the stable port index is in the authored port's coordinate system.
@@ -63467,6 +65106,15 @@ public:
           locations_(requirements.states.size())
     {}
 
+    /// Extend an existing Continuous inventory with Event realizations.
+    /// @param requirements Logical states indexed by the extended inventory.
+    /// @param continuous Supplies the already validated Continuous locations.
+    RealizationInventory(RealtimePortStateRequirements const& requirements,
+        ValidatedContinuousSuccessor continuous)
+        : requirements_(requirements), generation_("current"),
+          locations_(std::move(continuous.locations))
+    {}
+
     /// Index both binding families and verify each requirement was realized.
     /// @param realizations Actual Continuous and Event storage descriptions.
     std::expected<StateLocations, std::string> build(
@@ -63477,14 +65125,35 @@ public:
         if (!valid) return std::unexpected(std::move(valid.error()));
         valid = add_family(std::span{realizations.event_states}, PortKind::event);
         if (!valid) return std::unexpected(std::move(valid.error()));
+        return finish(std::nullopt);
+    }
+
+    /// Verify the realizations of the requested port kind on fresh cutover.
+    /// @param realizations Physical views of just that kind in the new layout.
+    /// @param kind Selects the requirements included in the result.
+    std::expected<StateLocations, std::string> build_family(
+        auto realizations, PortKind kind)
+    {
+        auto valid = add_family(realizations, kind);
+        if (!valid) return std::unexpected(std::move(valid.error()));
+        return finish(kind);
+    }
+
+private:
+    /// Validate the selected requirements and hand off their locations.
+    /// @param kind The only kind to validate, or empty for all kinds.
+    std::expected<StateLocations, std::string> finish(
+        std::optional<PortKind> kind)
+    {
         for (std::size_t index = 0; index < locations_.size(); ++index) {
-            valid = validate_requirement(index);
+            auto const& port = requirements_.states[index].configured_port;
+            if (kind && port.port_kind != *kind) continue;
+            auto valid = validate_requirement(index);
             if (!valid) return std::unexpected(std::move(valid.error()));
         }
         return std::move(locations_);
     }
 
-private:
     /// Attach the generation to an inventory consistency error.
     /// @param message The violated requirement or realization invariant.
     std::unexpected<std::string> error(std::string_view message) const
@@ -63588,25 +65257,61 @@ std::unexpected<std::string> duplicate_stable_state(std::string_view generation)
         + " realtime port-state inventory contains a duplicate stable identity");
 }
 
-/// Index each verified semantic state by its stable identity.
+/// Visit each stable identity once and report any duplicate insertion.
 /// @param requirements Owns the states and optional stable identities.
 /// @param locations Verified realization positions matching the requirements.
 /// @param generation Diagnostic label for the inventory that has a collision.
-std::expected<StableStateIndex, std::string> index_stable_states(
+/// @param kind Selects one port kind when the other is already validated.
+/// @param insert Records a key and reports whether the key is new.
+std::expected<void, std::string> visit_stable_states(
     RealtimePortStateRequirements const& requirements,
-    std::vector<std::optional<LocatedState>> const& locations,
-    std::string_view generation)
+    StateLocations const& locations, std::string_view generation,
+    std::optional<PortKind> kind, auto insert)
+{
+    for (std::size_t index = 0; index < requirements.states.size(); ++index) {
+        auto const& identity = requirements.states[index].stable_identity;
+        auto const& location = locations[index];
+        if (!location || !identity) continue;
+        if (kind && location->kind != *kind) continue;
+        auto const key = StableStateKey{*identity};
+        auto const unique = insert(key, *location);
+        if (!unique) return duplicate_stable_state(generation);
+    }
+    return {};
+}
+
+/// Index predecessor identities for matching, borrowing their existing keys.
+/// @param requirements Owns the predecessor's identities for the lookup.
+/// @param locations Physical realization indices of the predecessor states.
+std::expected<StableStateIndex, std::string> index_predecessor_states(
+    RealtimePortStateRequirements const& requirements,
+    StateLocations const& locations)
 {
     StableStateIndex result;
     result.reserve(requirements.states.size());
-    for (std::size_t index = 0; index < requirements.states.size(); ++index) {
-        auto const& requirement = requirements.states[index];
-        if (!requirement.stable_identity) continue;
-        auto [_, inserted] = result.emplace(
-            *requirement.stable_identity, *locations[index]);
-        if (!inserted) return duplicate_stable_state(generation);
-    }
+    auto const insert = [&](StableStateKey key, LocatedState location) {
+        return result.emplace(key, location).second;
+    };
+    auto ok = visit_stable_states(
+        requirements, locations, "previous", std::nullopt, insert);
+    if (!ok) return std::unexpected(std::move(ok.error()));
     return result;
+}
+
+/// Verify that each supplied successor identity occurs only once.
+/// @param requirements Owns the successor's identity fields.
+/// @param locations Realizations indexed by requirement.
+/// @param kind Restrict collision checks to the requested port kind.
+std::expected<void, std::string> validate_successor_state_ids(
+    RealtimePortStateRequirements const& requirements,
+    StateLocations const& locations, std::optional<PortKind> kind = {})
+{
+    std::unordered_set<StableStateKey, StableStateKeyHash> identities;
+    auto const insert = [&](StableStateKey key, LocatedState) {
+        return identities.emplace(key).second;
+    };
+    return visit_stable_states(
+        requirements, locations, "current", kind, insert);
 }
 
 /// Build the relative history window shared by two matching port states.
@@ -64027,6 +65732,20 @@ std::optional<RealtimePortStateTransition> make_fresh_input_transition(
     };
 }
 
+/// Record a new input's fresh window if it needs explicit backing.
+/// @param windows Receives windows in successor requirement order.
+/// @param location Logical and physical indices of the new input state.
+/// @param requirement History and in-flight extent of the new input.
+/// @param mode Storage policy for the fresh window.
+void append_fresh_input_window(
+    std::vector<RealtimePortStateTransition>& windows,
+    LocatedState location, RealtimePortStateRequirement const& requirement,
+    InheritedRealtimePortStateRealization mode)
+{
+    auto window = make_fresh_input_transition(location, requirement, mode);
+    if (window) windows.push_back(std::move(*window));
+}
+
 /// Check that two Continuous transfers describe the same target storage
 /// geometry.
 /// @param lhs First target view to use for the comparison.
@@ -64245,22 +65964,6 @@ private:
     }
 };
 
-/// Validate common Continuous geometry and decide Event stream ownership.
-/// @param plan Matched successor port states awaiting physical transfers.
-/// @param requirements Semantic identity and role of every successor state.
-/// @param realizations Selected steady storage for both port kinds.
-std::expected<void, std::string> classify_shared_successor_storage(
-    RealtimePortStateTransitionPlan& plan,
-    RealtimePortStateRequirements const& requirements,
-    RealtimePortStateRealizations const& realizations)
-{
-    auto const& continuous = realizations.sample_states;
-    auto geometry = validate_shared_continuous_storage(continuous);
-    if (!geometry) return geometry;
-    return SharedEventStorage(
-        plan, requirements.states, realizations.event_states).classify();
-}
-
 // The value a position of a successor sample window holds when no inherited
 // value fills it: the value its target storage starts with when that storage
 // declares one (a feedback timeline's detach() initial value, a slot-fed input
@@ -64312,70 +66015,54 @@ RetainedSampleComposition retain_sample_composition(
     return result;
 }
 
-class SteadyStorageTransfers {
+/// Indicate whether an inherited window contains any old frames.
+/// @param transition Semantic window in the successor read domain.
+bool
+has_inherited_frames(RealtimePortStateTransition const& transition)
+{
+    return transition.inherited_begin != transition.inherited_end;
+}
+
+/// Assign the address range of a transferred window.
+/// @param transfer Result record carrying the new physical window.
+/// @param window Extent of the target and its inherited subwindow.
+template<class Transfer, class Window>
+void set_transfer_window(Transfer& transfer, Window const& window)
+{
+    transfer.target_begin = window.target_begin;
+    transfer.target_end = window.target_end;
+    transfer.inherited_begin = window.inherited_begin;
+    transfer.inherited_end = window.inherited_end;
+}
+
+class SteadyContinuousTransfers {
     using TransferState = InheritedRealtimePortStateRealization;
     using Continuous = SampleRealtimePortStateRealization;
     using ContinuousAccess = SampleRealtimePortStateAccess;
     using ContinuousView = SampleRealtimePortStateStorageView;
     using ContinuousTransfer = SampleRealtimePortStateTransfer;
-    using Event = EventRealtimePortStateRealization;
-    using EventAccess = EventRealtimePortStateAccess;
-    using EventTransfer = EventRealtimePortStateTransfer;
     using Result = std::expected<void, std::string>;
 
+    RealtimePortStateTransitionPlan& plan;
+    std::span<Continuous const> previous;
+    std::span<Continuous const> current;
+
 public:
-    /// Plan how inherited windows reach the successor's steady storage.
-    /// @param cutover Receives transfers and any changed state realizations.
-    /// @param before Physical port state in the graph that is being replaced.
-    /// @param after Physical port state in the successor graph.
-    SteadyStorageTransfers(RealtimePortStateTransitionPlan& cutover,
-        RealtimePortStateRealizations const& before,
-        RealtimePortStateRealizations const& after)
+    /// Receive Continuous windows and the storage used to realize them.
+    /// @param cutover Supplies matched windows and receives their transfers.
+    /// @param before Physical Continuous state of the active predecessor.
+    /// @param after Physical Continuous state of the successor.
+    SteadyContinuousTransfers(RealtimePortStateTransitionPlan& cutover,
+        std::span<Continuous const> before, std::span<Continuous const> after)
         : plan(cutover), previous(before), current(after)
     {}
 
-    /// Plan Continuous windows, Event windows, and pending Event output seeds.
-    Result build()
-    {
-        auto continuous = plan_continuous_transfers();
-        if (!continuous) return continuous;
-        auto events = plan_event_transfers();
-        if (!events) return events;
-        return seed_pending_events();
-    }
-
 private:
-    RealtimePortStateTransitionPlan& plan;
-    RealtimePortStateRealizations const& previous;
-    RealtimePortStateRealizations const& current;
-    std::optional<std::map<std::size_t, std::size_t>> event_by_requirement;
-
-    /// Indicate whether an inherited window contains any old frames.
-    /// @param transition Semantic window in the successor read domain.
-    static bool
-    has_inherited_frames(RealtimePortStateTransition const& transition)
-    {
-        return transition.inherited_begin != transition.inherited_end;
-    }
-
     /// Check that the window declares the persistent storage to copy into.
     /// @param view Physical storage view chosen for the successor window.
-    template<class View>
-    static bool has_persistent_view(View const& view)
+    static bool has_persistent_view(ContinuousView const& view)
     {
         return view.node_storage_offset && !view.callback_arena_offset;
-    }
-
-    /// Assign the address range of a transferred window.
-    /// @param transfer Result record carrying the new physical window.
-    /// @param window Extent of the target and its inherited subwindow.
-    template<class Transfer, class Window>
-    static void set_transfer_window(Transfer& transfer, Window const& window)
-    {
-        transfer.target_begin = window.target_begin;
-        transfer.target_end = window.target_end;
-        transfer.inherited_begin = window.inherited_begin;
-        transfer.inherited_end = window.inherited_end;
     }
 
     /// Initialize the successor's mutable frames with no predecessor values.
@@ -64440,7 +66127,7 @@ private:
         auto const views = derivation_sources(target);
         auto const prior = transition.previous_realization_index;
         auto const before = derived && transition.has_predecessor
-            ? derivation_sources(previous.sample_states[prior])
+            ? derivation_sources(previous[prior])
             : std::vector<ContinuousView const*>{};
         return initialize_fresh_views(index, target, views, before, derived);
     }
@@ -64596,14 +66283,14 @@ private:
     {
         auto const& transition = plan.sample_states[index];
         auto const current_index = transition.current_realization_index;
-        auto const& target = current.sample_states[current_index];
+        auto const& target = current[current_index];
         if (!has_inherited_frames(transition))
             return plan_fresh_continuous(index, target);
         if (!transition.has_predecessor)
             return std::unexpected(
                 "sample state without a predecessor inherits values");
         auto const original = transition.previous_realization_index;
-        auto const& source = previous.sample_states[original];
+        auto const& source = previous[original];
         auto const access = target.retained_access;
         using Access = ContinuousAccess;
         if (access == Access::materialized || access == Access::composed)
@@ -64611,8 +66298,9 @@ private:
         return plan_direct_continuous(index, source, target);
     }
 
+public:
     /// Build steady-storage recipes for all accepted Continuous windows.
-    Result plan_continuous_transfers()
+    Result build()
     {
         auto const count = plan.sample_states.size();
         plan.sample_transfers.reserve(count);
@@ -64624,6 +66312,41 @@ private:
         }
         return {};
     }
+};
+
+class SteadyEventTransfers {
+    using TransferState = InheritedRealtimePortStateRealization;
+    using Event = EventRealtimePortStateRealization;
+    using EventAccess = EventRealtimePortStateAccess;
+    using EventTransfer = EventRealtimePortStateTransfer;
+    using Result = std::expected<void, std::string>;
+
+public:
+    /// Receive Event windows and the storage used to realize them.
+    /// @param cutover Supplies matched windows and receives their transfers.
+    /// @param before Physical Event state of the active predecessor.
+    /// @param after Physical Event state of the successor.
+    /// @param conversions Type changes selected for inherited Event windows.
+    SteadyEventTransfers(RealtimePortStateTransitionPlan& cutover,
+        std::span<Event const> before, std::span<Event const> after,
+        EventWindowConversions const& conversions)
+        : plan(cutover), previous(before), current(after),
+          event_conversions(conversions)
+    {}
+
+    /// Plan Event windows and seed pending Event outputs.
+    Result build()
+    {
+        plan_event_transfers();
+        return seed_pending_events();
+    }
+
+private:
+    RealtimePortStateTransitionPlan& plan;
+    std::span<Event const> previous;
+    std::span<Event const> current;
+    EventWindowConversions const& event_conversions;
+    std::optional<std::map<std::size_t, std::size_t>> event_by_requirement;
 
     /// Describe a transfer to this Event state in its persistent view.
     /// @param index Transition identifying the owning Event port state.
@@ -64658,52 +66381,13 @@ private:
     /// @param target Steady storage and producer index that own the window.
     void plan_fresh_event(std::size_t index, Event const& target)
     {
-        auto& transition = plan.event_states[index];
-        auto fresh = event_fresh_window_realization(target);
-        if (fresh != TransferState::transfer_to_steady_storage) {
-            transition.inherited_state_realization = TransferState::fresh_state;
-            return;
-        }
+        auto const& transition = plan.event_states[index];
         auto transfer = to_event_storage(index, target);
         transfer.source_access = EventAccess::immutable_empty;
         set_transfer_window(transfer, transition);
         transfer.inherited_begin = transition.target_begin;
         transfer.inherited_end = transition.target_begin;
         plan.event_transfers.push_back(std::move(transfer));
-    }
-
-    /// Test whether the state reads the whole stream and its source indices.
-    /// @param state Event port storage and optional selected source index.
-    static bool reads_indexed_stream(Event const& state)
-    {
-        return state.retained_storage
-            && state.retained_storage->has_source_indices
-            && !state.retained_source_index;
-    }
-
-    /// Check that the target can accept a steady copy of inherited events.
-    /// @param target Successor access policy and persistent stream.
-    static bool can_receive_events(Event const& target)
-    {
-        auto const& retained = target.retained_storage;
-        if (!retained || !has_persistent_view(*retained))
-            return false;
-        if (target.retained_access == EventAccess::direct) return true;
-        return target.retained_access == EventAccess::indexed_merged_source
-            && target.retained_storage->has_source_indices
-            && target.retained_source_index;
-    }
-
-    /// Resolve a conversion between the two Event sequences when types differ.
-    /// @param source Event type produced by the predecessor.
-    /// @param target Event type accepted by the successor.
-    static std::expected<std::optional<EventConversionPlan>, std::string>
-    stream_conversion(EventTypeId source, EventTypeId target)
-    try {
-        if (source == target) return std::optional<EventConversionPlan>{};
-        return std::optional{EventConversionRegistry::plan(source, target)};
-    } catch (std::exception const&) {
-        return std::unexpected("event state transfer lost its type conversion");
     }
 
     struct IndexedProducer {
@@ -64788,70 +66472,51 @@ private:
     /// @param index Semantic state identifying the frame window to preserve.
     /// @param source Predecessor stream with its recoverable storage.
     /// @param target Successor stream and source identity, when requested.
-    Result plan_inherited_events(std::size_t index, Event const& source,
+    void plan_inherited_events(std::size_t index, Event const& source,
         Event const& target)
     {
-        auto const indexed = reads_indexed_stream(target);
-        if (indexed && !source.retained_storage->has_source_indices) {
-            plan.event_states[index].inherited_state_realization =
-                TransferState::transition_only_storage;
-            return {};
-        }
-        if (!can_receive_events(target))
-            return std::unexpected(
-                "event state transfer lost its successor steady-storage view");
-        auto const before_type = source.retained_storage->type;
-        auto const after_type = target.retained_storage->type;
-        auto conversion = stream_conversion(before_type, after_type);
-        if (!conversion) return std::unexpected(std::move(conversion.error()));
+        auto const found = event_conversions.find(index);
+        auto conversion = found == event_conversions.end()
+            ? std::nullopt : std::optional{found->second};
         auto transfer = to_event_storage(index, target);
-        if (reads_indexed_stream(target) && reads_indexed_stream(source)
-            && !target.source_timings.empty()) {
-            plan_indexed_event(transfer, source, target, *conversion);
-            return {};
+        auto const remaps_sources = reads_indexed_event_stream(source)
+            && reads_indexed_event_stream(target);
+        if (remaps_sources && !target.source_timings.empty()) {
+            plan_indexed_event(transfer, source, target, conversion);
+            return;
         }
         bind_event_source(transfer, source);
-        transfer.source_conversion = std::move(*conversion);
+        transfer.source_conversion = std::move(conversion);
         set_transfer_window(transfer, plan.event_states[index]);
         plan.event_transfers.push_back(std::move(transfer));
-        return {};
     }
 
     /// Select a fresh or inherited Event transfer for the successor window.
     /// @param index Transition describing which project times to preserve.
-    Result plan_event_transfer(std::size_t index)
+    void plan_event_transfer(std::size_t index)
     {
         auto const& transition = plan.event_states[index];
         auto const target_index = transition.current_realization_index;
-        auto const& target = current.event_states[target_index];
+        auto const& target = current[target_index];
         if (!has_inherited_frames(transition)) {
             plan_fresh_event(index, target);
-            return {};
+            return;
         }
-        if (!transition.has_predecessor)
-            return std::unexpected(
-                "event state without a predecessor inherits events");
         auto const source_index = transition.previous_realization_index;
-        auto const& source = previous.event_states[source_index];
-        auto const& retained = source.retained_storage;
-        if (!retained || !has_persistent_view(*retained))
-            return std::unexpected(
-                "event state transfer lost its recoverable predecessor storage");
-        return plan_inherited_events(index, source, target);
+        auto const& source = previous[source_index];
+        plan_inherited_events(index, source, target);
     }
 
     /// Build steady-storage recipes for all accepted Event windows.
-    Result plan_event_transfers()
+    void plan_event_transfers()
     {
         auto const count = plan.event_states.size();
         plan.event_transfers.reserve(count);
         for (std::size_t index = 0; index < count; ++index) {
             auto const state = plan.event_states[index].inherited_state_realization;
             if (state != TransferState::transfer_to_steady_storage) continue;
-            auto ready = plan_event_transfer(index);
-            if (!ready) return ready;
+            plan_event_transfer(index);
         }
-        return {};
     }
 
     /// Find the transition that transfers an Event output's provisional events.
@@ -64943,14 +66608,14 @@ private:
         auto const& transition = plan.event_states[*index];
         auto const before = transition.previous_realization_index;
         auto const after = transition.current_realization_index;
-        auto const found = before < previous.event_states.size()
-            && after < current.event_states.size();
+        auto const found = before < previous.size()
+            && after < current.size();
         if (!found)
             return std::unexpected(
                 "event output seeding names a missing realization");
-        auto const& current_output = current.event_states[after];
+        auto const& current_output = current[after];
         if (event_shares_storage(current_output, target)) return {};
-        auto const& source = previous.event_states[before];
+        auto const& source = previous[before];
         if (!source.retained_storage
             || !event_storage_is_persistent_sequence(*source.retained_storage))
             return std::unexpected(
@@ -64991,7 +66656,7 @@ private:
     /// events.
     Result seed_pending_events()
     {
-        for (auto const& target : current.event_states) {
+        for (auto const& target : current) {
             if (target.retained_output_sources.empty()) continue;
             auto status = seed_event_stream(target);
             if (!status) return status;
@@ -64999,21 +66664,6 @@ private:
         return {};
     }
 };
-
-/// Build the transfers that can target the successor's steady storage.
-/// @param plan Owns accepted semantic transitions and receives transfer
-/// recipes.
-/// @param previous_realizations Predecessor's port-state storage.
-/// @param current_realizations Successor's port-state storage.
-std::expected<void, std::string> build_steady_storage_transfers(
-    RealtimePortStateTransitionPlan& plan,
-    RealtimePortStateRealizations const& previous_realizations,
-    RealtimePortStateRealizations const& current_realizations)
-{
-    return SteadyStorageTransfers{
-        plan, previous_realizations, current_realizations,
-    }.build();
-}
 
 // One transfer's claim on the positions of one successor storage target,
 // whatever its stream kind. Positions are relative to the cutover cursor of the
@@ -65074,6 +66724,24 @@ bool storage_claims_agree(StorageClaim const& a, StorageClaim const& b)
             || std::ranges::equal(a.fresh_value, b.fresh_value));
 }
 
+/// Measure a claim's interval length across the cutover cursor.
+/// @param claim Relative begin and exclusive end of one steady copy.
+std::uint64_t storage_claim_extent(StorageClaim const& claim)
+{
+    auto const end = static_cast<std::uint64_t>(claim.end);
+    auto const begin = static_cast<std::uint64_t>(claim.begin);
+    return end - begin;
+}
+
+/// Accept overlapping copies that share provenance or are both native.
+/// @param a First copy whose physical target is shared.
+/// @param b Another copy into the same target.
+bool claims_can_share_storage(StorageClaim const& a, StorageClaim const& b)
+{
+    if (a.native && b.native) return true;
+    return storage_claims_agree(a, b);
+}
+
 // Settles the claims on one target: native claims always agree with each other
 // and are kept first. Every other claim, largest first, is kept while it agrees
 // with every claim already kept; on_moved receives each claim that does not.
@@ -65086,14 +66754,14 @@ template <typename OnMoved>
 void settle_storage_claims(
     std::vector<StorageClaim>& claims, OnMoved&& on_moved)
 {
-    std::ranges::stable_sort(claims, [](StorageClaim const& a, StorageClaim const& b) {
+    std::ranges::stable_sort(claims, [](auto const& a, auto const& b) {
         if (a.native != b.native) return a.native;
-        return a.end - a.begin > b.end - b.begin;
+        return storage_claim_extent(a) > storage_claim_extent(b);
     });
     std::vector<StorageClaim const*> kept;
     for (auto const& claim : claims) {
         auto const agrees = [&](StorageClaim const* other) {
-            return storage_claims_agree(claim, *other);
+            return claims_can_share_storage(claim, *other);
         };
         auto const fits = claim.native || std::ranges::all_of(kept, agrees);
         if (fits) kept.push_back(&claim);
@@ -65209,8 +66877,72 @@ class ContinuousTransferClaims {
     using Access = SampleRealtimePortStateAccess;
     using Role = RealtimePortStateRole;
     using Result = std::expected<void, std::string>;
-    using ClaimsByChannel = std::unordered_map<
-        SampleTargetKey, std::vector<StorageClaim>, SampleTargetKeyHash>;
+    struct Target {
+        std::vector<StorageClaim> candidates;
+        std::vector<StorageClaim const*> accepted;
+    };
+
+    struct ClaimOnTarget {
+        Target* target;
+        StorageClaim const* claim;
+    };
+
+    struct StateClaims {
+        llvm::SmallVector<ClaimOnTarget, 1> claims;
+        bool all_native = true;
+        std::uint64_t widest = 0;
+
+        /// Record one claim and its contribution to the state's priority.
+        /// @param target Physical channel shared by multiple claimants.
+        /// @param claim Candidate copy into that channel.
+        void add(Target& target, StorageClaim const& claim)
+        {
+            claims.push_back({&target, &claim});
+            all_native &= claim.native;
+            widest = std::max(widest, storage_claim_extent(claim));
+        }
+
+        /// Test claims in consecutive groups of the same physical channel.
+        bool fits() const
+        {
+            std::size_t first = 0;
+            auto const pending = std::span{claims.data(), claims.size()};
+            for (std::size_t index = 0; index < pending.size(); ++index) {
+                auto const& entry = pending[index];
+                if (pending[first].target != entry.target) first = index;
+                auto const siblings = pending.subspan(first, index - first);
+                if (!fits_target(entry, siblings)) return false;
+            }
+            return true;
+        }
+
+        /// Publish all claims if every target can accept them.
+        bool try_admit() const
+        {
+            if (!all_native && !fits()) return false;
+            for (auto const& entry : claims)
+                entry.target->accepted.push_back(entry.claim);
+            return true;
+        }
+
+    private:
+        /// Compare a claim against already admitted states and its siblings.
+        /// @param entry Claim to test on one channel.
+        /// @param siblings Earlier claims by this state on the same channel.
+        static bool fits_target(ClaimOnTarget entry,
+            std::span<ClaimOnTarget const> siblings)
+        {
+            auto const agrees = [&](StorageClaim const* other) {
+                return claims_can_share_storage(*entry.claim, *other);
+            };
+            if (!std::ranges::all_of(entry.target->accepted, agrees))
+                return false;
+            return std::ranges::all_of(siblings, agrees, &ClaimOnTarget::claim);
+        }
+    };
+
+    using ClaimsByChannel =
+        std::unordered_map<SampleTargetKey, Target, SampleTargetKeyHash>;
 
     Plan& plan_;
     Requirements const& requirements_;
@@ -65231,25 +66963,72 @@ public:
     {
     }
 
-    /// Reject oversized windows, settle matching claims, then protect fresh
-    /// successor storage. Displace each rejected state's complete window.
+    /// Enforce steady capacity and fresh windows before settling copy claims.
+    /// Displace each rejected state's complete window.
     Result resolve()
     {
         enforce_ring_capacities();
         auto ready = collect_transfer_claims();
         if (!ready) return ready;
-        for (auto& [_, claims] : targets_) {
-            settle_storage_claims(claims, [&](StorageClaim const& claim) {
-                displace(claim);
-            });
-        }
         protect_fresh_windows();
+        settle_remaining_claims();
         adopt_transition_storage(plan_.sample_states, plan_.sample_transfers,
             moved_, [](Transfer const&) { return false; });
         return {};
     }
 
 private:
+    /// Group eligible claims on contested channels by logical state.
+    /// Claims of one state on the same target stay adjacent.
+    std::vector<StateClaims> competing_states()
+    {
+        std::vector<StateClaims> result;
+        for (auto& [_, target] : targets_) group_claims(target, result);
+        return result;
+    }
+
+    /// Add this channel's competing claims to their states in transfer order.
+    /// @param target Shared channel with candidate transfers.
+    /// @param states Collects eligible claims grouped by successor state.
+    void group_claims(Target& target, std::vector<StateClaims>& states) const
+    {
+        if (target.candidates.size() < 2) return;
+        for (auto const& claim : target.candidates) {
+            auto const state = claim_state(claim);
+            if (moved_[state]) continue;
+            if (states.empty()) states.resize(moved_.size());
+            states[state].add(target, claim);
+        }
+    }
+
+    /// Preserve native owners first. For other states, prefer the widest
+    /// contested claim. Equal priorities keep successor requirement order.
+    /// @param states Eligible claims for each successor Continuous state.
+    static std::vector<std::size_t> admission_order(
+        std::span<StateClaims const> states)
+    {
+        std::vector<std::size_t> order;
+        for (std::size_t index = 0; index < states.size(); ++index) {
+            if (!states[index].claims.empty()) order.push_back(index);
+        }
+        std::ranges::sort(order, [&](auto left, auto right) {
+            auto const& a = states[left];
+            auto const& b = states[right];
+            if (a.all_native != b.all_native) return a.all_native;
+            if (a.widest != b.widest) return a.widest > b.widest;
+            return left < right;
+        });
+        return order;
+    }
+
+    /// Admit claims together so a rejected state never displaces a reader.
+    void settle_remaining_claims()
+    {
+        auto const states = competing_states();
+        for (auto const index : admission_order(states))
+            moved_[index] = !states[index].try_admit();
+    }
+
     /// Check if one steady ring covers the entire claimed frame interval.
     /// @param transfer Copy whose target extent must fit in one ring cycle.
     static bool fits_steady_ring(Transfer const& transfer)
@@ -65345,7 +67124,7 @@ private:
                 "sample state transfer names a missing successor requirement");
         auto const role = states[requirement].role;
         auto const key = continuous_storage_key(target);
-        targets_[key].push_back(claim_for(transfer, role, index));
+        targets_[key].candidates.push_back(claim_for(transfer, role, index));
         return {};
     }
 
@@ -65360,11 +67139,18 @@ private:
         return {};
     }
 
-    /// Mark the entire semantic state for displacement, including other copies.
-    /// @param claim Rejected copy into shared successor storage.
-    void displace(StorageClaim const& claim)
+    /// Find the semantic state that owns this physical copy.
+    /// @param claim Candidate copy into shared successor storage.
+    std::size_t claim_state(StorageClaim const& claim) const
     {
-        moved_[plan_.sample_transfers[claim.transfer].transition_index] = true;
+        return plan_.sample_transfers[claim.transfer].transition_index;
+    }
+
+    /// Reject the complete state that owns the conflicting copy.
+    /// @param claim Copy that overlaps an unmatched state's fresh window.
+    void reject_claim(StorageClaim const& claim)
+    {
+        moved_[claim_state(claim)] = true;
     }
 
     /// Identify successor requirements that already have a transition.
@@ -65419,8 +67205,8 @@ private:
         if (fresh.begin == fresh.end) return;
         auto const value = sample_fresh_value(view, realization);
         fresh.fresh_value = value;
-        for (auto const& claim : target->second)
-            if (!storage_claims_agree(fresh, claim)) displace(claim);
+        for (auto const& claim : target->second.candidates)
+            if (!storage_claims_agree(fresh, claim)) reject_claim(claim);
     }
 
     /// Keep claims from replacing unmatched producer history and fresh inputs.
@@ -65447,6 +67233,45 @@ std::expected<void, std::string> resolve_continuous_transfer_conflicts(
 } // namespace
 
 namespace {
+
+/// Emit Continuous copies into validated storage and settle their claims.
+/// @param plan Matched or fresh Continuous windows, receiving steady copies.
+/// @param requirements Successor port roles and history requirements.
+/// @param previous Predecessor Continuous views supplying inherited frames.
+/// @param current Successor storage views receiving the copies.
+std::expected<void, std::string> plan_continuous_transfers(
+    RealtimePortStateTransitionPlan& plan,
+    RealtimePortStateRequirements const& requirements,
+    std::span<SampleRealtimePortStateRealization const> previous,
+    RealtimePortStateRealizations const& current)
+{
+    auto const& states = current.sample_states;
+    auto built = SteadyContinuousTransfers{plan, previous, states}.build();
+    if (!built) return built;
+    return resolve_continuous_transfer_conflicts(plan, requirements, current);
+}
+
+/// Classify shared Event streams, emit copies, and resolve their conflicts.
+/// @param plan Matched or fresh Event windows, receiving steady copies.
+/// @param requirements Successor Event state identities and roles.
+/// @param previous Predecessor Event views supplying inherited records.
+/// @param current Successor Event views receiving the records.
+/// @param conversions Payload conversion for each Event window that needs it.
+std::expected<void, std::string> plan_event_transfers(
+    RealtimePortStateTransitionPlan& plan,
+    RealtimePortStateRequirements const& requirements,
+    std::span<EventRealtimePortStateRealization const> previous,
+    std::span<EventRealtimePortStateRealization const> current,
+    EventWindowConversions const& conversions)
+{
+    auto ownership = SharedEventStorage(
+        plan, requirements.states, current).classify();
+    if (!ownership) return ownership;
+    auto events = SteadyEventTransfers{
+        plan, previous, current, conversions}.build();
+    if (!events) return events;
+    return resolve_event_transfer_conflicts(plan, requirements);
+}
 
 class PortStateTransitionPlanner {
     template<class T = void>
@@ -65478,23 +67303,27 @@ public:
         : previous(previous), current(current)
     {}
 
-    /// Validate the realization inventories before matching stable ports.
-    /// Then classify shared storage, prepare copies and resolve conflicts.
-    Result<Plan> build()
+    /// Match validated storage to the predecessor, then select its transfers.
+    /// @param continuous Validated successor locations from steady lowering.
+    /// @param cache Optional lookup slot for this predecessor and its phase.
+    Result<Plan> build(
+        std::optional<ValidatedContinuousSuccessor> continuous = {},
+        std::shared_ptr<PredecessorStateIndex const>* cache = nullptr)
     {
-        auto before = index_realizations(
-            previous.requirements, previous.realizations, "previous");
-        if (!before) return Error(std::move(before.error()));
-        auto after = index_realizations(
-            current.requirements, current.realizations, "current");
-        if (!after) return Error(std::move(after.error()));
-        auto prior = index_stable_states(previous.requirements, *before, "previous");
+        StableStateIndex local;
+        auto prior = predecessor_states(cache, local);
         if (!prior) return Error(std::move(prior.error()));
-        auto identities = index_stable_states(current.requirements, *after, "current");
-        if (!identities) return Error(std::move(identities.error()));
-        auto matched = match_port_windows(*prior, *after);
+        auto const checked_continuous = continuous.has_value();
+        auto after = index_successor(std::move(continuous));
+        if (!after) return Error(std::move(after.error()));
+        auto const kind = checked_continuous
+            ? std::optional{PortKind::event} : std::nullopt;
+        auto valid = validate_successor_state_ids(
+            current.requirements, *after, kind);
+        if (!valid) return Error(std::move(valid.error()));
+        auto matched = match_port_windows(**prior, *after);
         if (!matched) return Error(std::move(matched.error()));
-        auto chosen = plan_transfers();
+        auto chosen = plan_transfers(checked_continuous);
         if (!chosen) return Error(std::move(chosen.error()));
         return std::move(result);
     }
@@ -65503,22 +67332,58 @@ private:
     Generation previous;
     Generation current;
     Plan result;
+    EventWindowConversions event_conversions;
 
-    /// Assign the storage sharing and copies according to the matched
-    /// windows. A destination may be reassigned to temporary storage if
-    /// its successor's shared steady allocation cannot hold both inputs.
-    Result<> plan_transfers()
+    /// Resolve the physical locations of stable predecessor states once.
+    /// @param cache Retains the lookup across cuts of the same realization.
+    /// @param local Owns the lookup when no cache is supplied.
+    Result<StableStateIndex const*> predecessor_states(
+        std::shared_ptr<PredecessorStateIndex const>* cache,
+        StableStateIndex& local) const
     {
-        auto classified = classify_shared_successor_storage(
-            result, current.requirements, current.realizations);
-        if (!classified) return classified;
-        auto copies = build_steady_storage_transfers(
-            result, previous.realizations, current.realizations);
-        if (!copies) return copies;
-        auto continuous = resolve_continuous_transfer_conflicts(
-            result, current.requirements, current.realizations);
+        if (cache && *cache) return &(*cache)->states;
+        auto before = index_realizations(
+            previous.requirements, previous.realizations, "previous");
+        if (!before) return Error(std::move(before.error()));
+        auto states = index_predecessor_states(previous.requirements, *before);
+        if (!states) return Error(std::move(states.error()));
+        if (cache) {
+            *cache = std::make_shared<PredecessorStateIndex>(
+                std::move(*states));
+            return &(*cache)->states;
+        }
+        local = std::move(*states);
+        return &local;
+    }
+
+    /// Complete the successor inventory, reusing its Continuous locations.
+    /// @param continuous May supply the validated Continuous entries.
+    Result<StateLocations> index_successor(
+        std::optional<ValidatedContinuousSuccessor> continuous) const
+    {
+        auto const& requirements = current.requirements;
+        auto const& views = current.realizations;
+        if (!continuous)
+            return index_realizations(requirements, views, "current");
+        return RealizationInventory(requirements, std::move(*continuous))
+            .build_family(std::span{views.event_states}, PortKind::event);
+    }
+
+    /// Select the two independent transfer families for a live cutover.
+    /// @param checked_continuous Whether declaration checked shared geometry.
+    Result<> plan_transfers(bool checked_continuous)
+    {
+        auto const& views = current.realizations.sample_states;
+        auto geometry = checked_continuous
+            ? Result<>{} : validate_shared_continuous_storage(views);
+        if (!geometry) return geometry;
+        auto continuous = plan_continuous_transfers(
+            result, current.requirements, previous.realizations.sample_states,
+            current.realizations);
         if (!continuous) return continuous;
-        return resolve_event_transfer_conflicts(result, current.requirements);
+        return plan_event_transfers(
+            result, current.requirements, previous.realizations.event_states,
+            current.realizations.event_states, event_conversions);
     }
 
     /// Match in successor order, preserving the ordering of both kinds of
@@ -65546,7 +67411,8 @@ private:
     {
         auto const& requirement = current.requirements.states[found.requirement];
         auto const& identity = requirement.stable_identity;
-        auto const match = identity ? prior.find(*identity) : prior.end();
+        auto const match = identity
+            ? prior.find(StableStateKey{*identity}) : prior.end();
         if (match == prior.end()) {
             append_fresh_window(found, requirement);
             return {};
@@ -65570,10 +67436,8 @@ private:
         auto const mode = continuous
             ? fresh_window_realization(views.sample_states[index])
             : event_fresh_window_realization(views.event_states[index]);
-        auto fresh = make_fresh_input_transition(located, requirement, mode);
-        if (!fresh) return;
         auto& windows = continuous ? result.sample_states : result.event_states;
-        windows.push_back(std::move(*fresh));
+        append_fresh_input_window(windows, located, requirement, mode);
     }
 
     /// Adjust the new input window at the first freshly finalized position.
@@ -65644,8 +67508,7 @@ private:
         return {};
     }
 
-    /// Choose an Event inheritance mode based on the old and new retained
-    /// sequences, then align a Sequential input to its delivery position.
+    /// Align the Event window before selecting backing for inherited events.
     /// @param transition Candidate Event window across the cutover.
     /// @param match Old and new semantic states and their storage indices.
     Result<> append_event_window(Transition transition, StateMatch const& match)
@@ -65654,12 +67517,17 @@ private:
         auto const& current_states = current.realizations.event_states;
         auto const& before = previous_states[match.previous.realization];
         auto const& after = current_states[match.current.realization];
-        auto storage = select_event_inherited_state_realization(before, after);
-        if (!storage) return Error(std::move(storage.error()));
-        transition.inherited_state_realization = *storage;
         auto adjusted = adjust_sequential_input(transition, match, before, after,
             event_input_sources, event_fresh_window_realization);
         if (!adjusted) return adjusted;
+        auto const input = match.after.role == Role::sequential_input_history;
+        auto storage = select_event_inherited_state_realization(
+            before, after, transition, input);
+        if (!storage) return Error(std::move(storage.error()));
+        transition.inherited_state_realization = storage->realization;
+        if (storage->conversion)
+            event_conversions.emplace(result.event_states.size(),
+                std::move(*storage->conversion));
         result.event_states.push_back(std::move(transition));
         return {};
     }
@@ -65676,6 +67544,25 @@ private:
         return append_event_window(std::move(*transition), match);
     }
 };
+
+/// Plan live inheritance using the inventory validated during declaration.
+/// @param predecessor Active graph's logical requirements and physical views.
+/// @param requirements Successor's logical requirements, in inventory order.
+/// @param views Successor's steady physical storage.
+/// @param continuous Supplies the validated Continuous successor.
+std::expected<RealtimePortStateTransitionPlan, std::string>
+plan_live_cutover(
+    LoweringTransitionInput const& predecessor,
+    RealtimePortStateRequirements const& requirements,
+    RealtimePortStateRealizations const& views,
+    ValidatedContinuousSuccessor continuous)
+{
+    return PortStateTransitionPlanner(
+        {predecessor.predecessor_requirements,
+         predecessor.predecessor_realizations},
+        {requirements, views}).build(
+            std::move(continuous), predecessor.state_index);
+}
 
 } // namespace
 
@@ -65700,6 +67587,63 @@ namespace {
 
 using FreshStorageResult =
     std::expected<std::vector<FreshSampleStorageValue>, std::string>;
+
+/// Validate the physical locations of one port kind on an empty cutover.
+/// @param requirements All semantic states of the new graph.
+/// @param states Actual views of the chosen port kind.
+/// @param kind Selects the semantic states expected in those views.
+std::expected<StateLocations, std::string> index_fresh_states(
+    RealtimePortStateRequirements const& requirements,
+    auto states, PortKind kind)
+{
+    auto locations = RealizationInventory(requirements, "current")
+        .build_family(states, kind);
+    if (!locations) return std::unexpected(std::move(locations.error()));
+    auto valid = validate_successor_state_ids(requirements, *locations);
+    if (!valid) return std::unexpected(std::move(valid.error()));
+    return locations;
+}
+
+/// Build fresh windows in logical order for either port kind.
+/// @param windows Receives any input windows needing first-use history.
+/// @param requirements First generation's semantic states in logical order.
+/// @param locations Validated physical indices of the selected port kind.
+/// @param states Physical storage views of that kind.
+/// @param storage_for Chooses the fresh history mode for one view.
+void append_fresh_windows(
+    std::vector<RealtimePortStateTransition>& windows,
+    RealtimePortStateRequirements const& requirements,
+    StateLocations const& locations, auto states, auto storage_for)
+{
+    windows.reserve(states.size());
+    for (auto const& location : locations) {
+        if (!location) continue;
+        auto const& requirement = requirements.states[location->requirement];
+        auto const& state = states[location->realization];
+        append_fresh_input_window(windows, *location,
+            requirement, storage_for(state));
+    }
+}
+
+/// Add the Event windows to the Continuous plan already used by declaration.
+/// @param prepared Fresh Continuous windows and settled storage claims.
+/// @param requirements Successor's logical port state in requirement order.
+/// @param realizations Includes the Event views added after Continuous layout.
+std::expected<RealtimePortStateTransitionPlan, std::string>
+finish_fresh_cutover(
+    RealtimePortStateTransitionPlan prepared,
+    RealtimePortStateRequirements const& requirements,
+    RealtimePortStateRealizations const& realizations)
+{
+    auto const states = std::span{realizations.event_states};
+    auto locations = index_fresh_states(requirements, states, PortKind::event);
+    if (!locations) return std::unexpected(std::move(locations.error()));
+    append_fresh_windows(prepared.event_states, requirements, *locations,
+        states, event_fresh_window_realization);
+    auto chosen = plan_event_transfers(prepared, requirements, {}, states, {});
+    if (!chosen) return std::unexpected(std::move(chosen.error()));
+    return prepared;
+}
 
 class FreshContinuousStorage {
     struct Region {
@@ -65831,6 +67775,31 @@ private:
     }
 };
 
+/// Select the fresh windows and derive any initializer shared by their targets.
+/// @param requirements New graph's logical port states.
+/// @param realizations New graph's Continuous storage views.
+std::expected<FreshContinuousPlan, std::string> prepare_fresh_continuous(
+    RealtimePortStateRequirements const& requirements,
+    RealtimePortStateRealizations const& realizations)
+{
+    auto const states = std::span{realizations.sample_states};
+    auto locations = index_fresh_states(requirements, states, PortKind::sample);
+    if (!locations) return std::unexpected(std::move(locations.error()));
+    auto geometry = validate_shared_continuous_storage(states);
+    if (!geometry) return std::unexpected(std::move(geometry.error()));
+    RealtimePortStateTransitionPlan plan;
+    append_fresh_windows(plan.sample_states, requirements, *locations, states,
+        fresh_window_realization);
+    auto chosen = plan_continuous_transfers(
+        plan, requirements, {}, realizations);
+    if (!chosen) return std::unexpected(std::move(chosen.error()));
+    auto values = FreshContinuousStorage(requirements, realizations)
+        .build(plan);
+    if (!values) return std::unexpected(std::move(values.error()));
+    return FreshContinuousPlan{
+        std::move(plan), std::move(*values), {std::move(*locations)}};
+}
+
 } // namespace
 
 /// Resolve nonzero initial values without a predecessor generation.
@@ -65840,10 +67809,9 @@ FreshStorageResult plan_fresh_sample_storage_values(
     RealtimePortStateRequirements const& requirements,
     RealtimePortStateRealizations const& realizations)
 {
-    auto plan = plan_realtime_port_state_transition({}, {}, requirements,
-        realizations);
+    auto plan = prepare_fresh_continuous(requirements, realizations);
     if (!plan) return std::unexpected(std::move(plan.error()));
-    return FreshContinuousStorage(requirements, realizations).build(*plan);
+    return std::move(plan->values);
 }
 
 // Transition-only storage allocation
@@ -66017,9 +67985,21 @@ private:
     // of a transition-only input, keyed by that cursor's offset.
     using CursorCell = std::pair<std::size_t, NodeLayout::RegionHandle>;
     std::vector<CursorCell> cutover_index_cells;
+    template<class Group>
+    class SuffixGroups {
+        PortMap<std::array<std::vector<Group>, 2>> by_port;
+
+    public:
+        /// Find the rings for this port and direction in declaration order.
+        /// @param requirement The semantic state requesting a temporary ring.
+        std::vector<Group>& for_port(Requirement const& requirement)
+        {
+            auto const output = requirement.direction == PortDirection::output;
+            return by_port[requirement.configured_port][output];
+        }
+    };
+
     struct SuffixTargetGroup {
-        NodeBundlePortId configured_port{};
-        PortDirection direction = PortDirection::input;
         std::optional<std::size_t> steady_storage_offset{};
         SampleRealtimePortStateStorageView geometry{};
         // Every occupant's window ends at this position and holds this many
@@ -66035,10 +68015,8 @@ private:
         };
         std::vector<Occupant> occupants{};
     };
-    std::vector<SuffixTargetGroup> suffix_groups;
+    SuffixGroups<SuffixTargetGroup> suffix_groups;
     struct EventSuffixTargetGroup {
-        NodeBundlePortId configured_port{};
-        PortDirection direction = PortDirection::input;
         EventRealtimePortStateStorageView geometry{};
         NodeLayout::RegionHandle region{};
         struct Occupant {
@@ -66047,7 +68025,7 @@ private:
         };
         std::vector<Occupant> occupants{};
     };
-    std::vector<EventSuffixTargetGroup> event_suffix_groups;
+    SuffixGroups<EventSuffixTargetGroup> event_suffix_groups;
 
     std::vector<bool> has_sample_transfer;
 
@@ -66335,8 +68313,7 @@ private:
         auto const& req = state.requirement;
         auto const& range = state.transition;
         if (group.steady_storage_offset != target.steady_offset
-            || group.configured_port != req.configured_port
-            || group.direction != req.direction || group.window_end != range.target_end
+            || group.window_end != range.target_end
             || group.in_flight != req.in_flight_samples
             || !same_suffix_geometry(group.geometry, target.view))
             return false;
@@ -66355,12 +68332,13 @@ private:
         ContinuousSuffixState const& state,
         ContinuousSuffixTarget const& target)
     {
-        auto group = std::ranges::find_if(suffix_groups, [&](auto const& existing) {
+        auto& groups = suffix_groups.for_port(state.requirement);
+        auto group = std::ranges::find_if(groups, [&](auto const& existing) {
             return shares_continuous_suffix(existing, state, target);
         });
-        if (group == suffix_groups.end()) {
-            add_continuous_suffix_group(state, target);
-            group = std::prev(suffix_groups.end());
+        if (group == groups.end()) {
+            add_continuous_suffix_group(groups, state, target);
+            group = std::prev(groups.end());
         }
         group->occupants.push_back({target.view.representation_channel,
             state.transition.target_begin, state.transition.target_end});
@@ -66368,17 +68346,18 @@ private:
     }
 
     /// Declare a new ring after all of its storage requirements are known.
+    /// @param groups Existing rings for this port and direction.
     /// @param state Gives the configured target and its end position.
     /// @param target Supplies the byte count and alignment.
-    void add_continuous_suffix_group(ContinuousSuffixState const& state,
+    void add_continuous_suffix_group(std::vector<SuffixTargetGroup>& groups,
+        ContinuousSuffixState const& state,
         ContinuousSuffixTarget const& target)
     {
         auto const& view = target.view;
         auto const region = layout_builder.declare_raw_region(
             view.storage_size_bytes, view.geometry.element_alignment);
         auto const& req = state.requirement;
-        suffix_groups.push_back({
-            .configured_port = req.configured_port, .direction = req.direction,
+        groups.push_back({
             .steady_storage_offset = target.steady_offset, .geometry = view,
             .window_end = state.transition.target_end,
             .in_flight = req.in_flight_samples, .region = region,
@@ -66679,12 +68658,8 @@ private:
     static bool shares_event_suffix(EventSuffixTargetGroup const& group,
         EventSuffixState const& state, EventView const& target)
     {
-        auto const& req = state.requirement;
         auto const& window = state.transition;
-        if (group.configured_port != req.configured_port
-            || group.direction != req.direction
-            || !same_event_target_geometry(group.geometry, target))
-            return false;
+        if (!same_event_target_geometry(group.geometry, target)) return false;
         return std::ranges::none_of(group.occupants, [&](auto const& span) {
             return window.target_begin < span.end && span.begin < window.target_end;
         });
@@ -66697,18 +68672,15 @@ private:
     NodeLayout::RegionHandle claim_event_suffix(EventSuffixState const& state,
         EventView const& target)
     {
-        auto group = std::ranges::find_if(event_suffix_groups, [&](auto const& existing) {
+        auto& groups = event_suffix_groups.for_port(state.requirement);
+        auto group = std::ranges::find_if(groups, [&](auto const& existing) {
             return shares_event_suffix(existing, state, target);
         });
-        if (group == event_suffix_groups.end()) {
+        if (group == groups.end()) {
             auto const region = layout_builder.declare_raw_region(
                 target.size_bytes, target.alignment);
-            event_suffix_groups.push_back({
-                .configured_port = state.requirement.configured_port,
-                .direction = state.requirement.direction,
-                .geometry = target, .region = region,
-            });
-            group = std::prev(event_suffix_groups.end());
+            groups.push_back({.geometry = target, .region = region});
+            group = std::prev(groups.end());
         }
         group->occupants.push_back({
             .begin = state.transition.target_begin, .end = state.transition.target_end});

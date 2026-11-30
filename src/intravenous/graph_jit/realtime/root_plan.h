@@ -5,6 +5,7 @@
 #include <intravenous/graph_jit/region_specialization.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -21,6 +22,10 @@ struct PrimitiveActivityState;
 
 namespace realtime {
 inline constexpr std::size_t no_index = std::numeric_limits<std::size_t>::max();
+inline constexpr int pace_exponent_limit =
+    std::numeric_limits<std::size_t>::digits;
+inline constexpr auto no_pace_cursor = std::numeric_limits<std::uint8_t>::max();
+using PaceCursorIndices = std::array<std::uint8_t, 2 * pace_exponent_limit + 1>;
 
 inline std::size_t align_up(std::size_t value, std::size_t alignment) noexcept
 {
@@ -149,6 +154,15 @@ struct BindingTemplateCopy {
     std::size_t size = 0;
 };
 
+// Ranges index the complete root's tables. The split uses its own coalesced
+// template copies, so it never copies an intervening primitive's bindings.
+struct RootPartPreparation {
+    std::vector<BindingTemplateCopy> template_copies{};
+    std::vector<TickInvocationSlotRange> pointers{};
+    std::vector<TickInvocationSlotRange> sample_addresses{};
+    std::vector<TickInvocationSlotRange> event_addresses{};
+};
+
 // The Tick runtime slots of one primitive, resolved against its port plans.
 struct RootTickSlots {
     TickNodeInvocationPlan invocation{};
@@ -176,9 +190,13 @@ struct RootBeginIndex {
     std::int32_t pace_exponent = 0;
 };
 
+struct RootNodeConfiguration {
+    std::vector<std::shared_ptr<ImmutableConfigData const>> immutable_data{};
+    AlignedBytes bytes{};
+};
+
 struct RootPrimitive {
-    std::vector<std::shared_ptr<ImmutableConfigData const>> immutable_config_data{};
-    AlignedBytes node_data{};
+    std::byte const* node_data = nullptr;
     details::NodeCompilerOperations callbacks{};
     // Root-scratch offsets of the primitive's reflected binding arrays and of
     // its ReflectedNodeTickContext. The context holds the same values for every
@@ -207,12 +225,12 @@ struct RootPrimitive {
     // events inherited in an output's history/in-flight window.
     std::size_t sparse_event_begins_offset = 0;
     std::vector<RootBeginIndex> begin_indices{};
-    // Per event input: a Tick slot supplies it, so its activity is not shared
-    // through the event representation's activity summary.
-    std::vector<std::uint8_t> slot_supplied_event_inputs{};
-    // Representations written by the realtime outputs.
-    std::vector<std::size_t> output_sample_representations{};
-    std::vector<std::size_t> output_event_representations{};
+    // One compact summary slot per Event input of a TTL callback.
+    // Invocation-supplied inputs use no_index and are checked directly.
+    std::vector<std::size_t> event_input_activity{};
+    // Compact activity epoch slots of the representations this callback writes.
+    std::vector<std::size_t> sample_activity_writes{};
+    std::vector<std::size_t> event_activity_writes{};
 };
 
 enum class RootOperationKind : std::uint8_t {
@@ -373,7 +391,8 @@ struct RealtimeRootPlan {
     PartSlots foreground_tick_slots{};
     std::vector<realtime::RootAddress> sample_addresses{};
     std::vector<realtime::RootAddress> event_addresses{};
-    std::vector<realtime::AlignedBytes> immutable_storage{};
+    std::shared_ptr<std::vector<realtime::AlignedBytes> const>
+        immutable_storage{};
     // Per sample representation, its producer authored extent or no_index,
     // and its pace's Sequential cursor or no_index.
     std::vector<std::size_t> authored_extents{};
@@ -414,6 +433,19 @@ struct RealtimeRootPlan {
     // Some primitive has a TTL activity plan, so the root keeps
     // representation epochs for the activity summaries.
     bool tracks_activity = false;
+    realtime::RootPartPreparation early_preparation{};
+    realtime::RootPartPreparation foreground_preparation{};
+    struct ActivitySlots {
+        std::vector<std::size_t> sample{};
+        std::vector<std::size_t> event{};
+        std::size_t sample_count = 0;
+        std::size_t event_count = 0;
+    };
+    ActivitySlots activity_slots{};
+    realtime::PaceCursorIndices cursor_by_pace{};
+    std::vector<std::vector<std::size_t>> extents_by_cursor{};
+    std::shared_ptr<std::vector<realtime::RootNodeConfiguration> const>
+        node_configurations{};
 };
 
 } // namespace iv::graph_jit

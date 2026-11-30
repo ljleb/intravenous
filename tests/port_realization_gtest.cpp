@@ -588,13 +588,25 @@ TEST(PortRealization, WireConversionKeepsTheResolvedPaceOfASlowerPort)
     auto const before = iv::graph_jit::resolve_graph_ports(graph, 0);
     ASSERT_TRUE(before) << before.error();
     ASSERT_EQ(before->ports.execution_rate(position), iv::PortPace{});
-    auto const stages = iv::graph_jit::detail::expand_wire_conversions(graph, *before);
-    ASSERT_EQ(stages.size(), 1u);
-    auto const after = iv::graph_jit::resolve_port_realization(graph);
-    ASSERT_TRUE(after) << after.error();
-    EXPECT_EQ(after->execution_rate(source), before->ports.execution_rate(source));
-    EXPECT_EQ(after->execution_rate(position), before->ports.execution_rate(position));
-    EXPECT_EQ(after->input(position, 0).absolute_pace, iv::PortPace::from_exponent(-1));
+    auto const expanded =
+        iv::graph_jit::detail::resolve_and_expand_wire_conversions(graph, 0);
+    ASSERT_TRUE(expanded) << expanded.error();
+    ASSERT_EQ(expanded->wire_conversions.size(), 1u);
+    auto const stage = expanded->wire_conversions.front().bundle;
+    auto const& after = expanded->ports;
+    auto const pace = iv::PortPace::from_exponent(-1);
+    EXPECT_EQ(after.execution_rate(source), before->ports.execution_rate(source));
+    EXPECT_EQ(after.execution_rate(position), before->ports.execution_rate(position));
+    EXPECT_EQ(after.input(position, 0).absolute_pace, pace);
+    EXPECT_EQ(after.input(stage, 0).absolute_pace, pace);
+    EXPECT_EQ(after.output(stage, 0).absolute_pace, pace);
+
+    auto const checked = iv::graph_jit::resolve_port_realization(graph);
+    ASSERT_TRUE(checked) << checked.error();
+    EXPECT_EQ(after.output(source, 0), checked->output(source, 0));
+    EXPECT_EQ(after.input(position, 0), checked->input(position, 0));
+    EXPECT_EQ(after.input(stage, 0), checked->input(stage, 0));
+    EXPECT_EQ(after.output(stage, 0), checked->output(stage, 0));
 }
 
 TEST(PortRealization, PropagatesValueTypesAcrossSubgraphBoundaries)

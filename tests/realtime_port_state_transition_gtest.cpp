@@ -924,6 +924,52 @@ TEST(RealtimePortStateTransition, MaterializesInheritedSampleStateIntoSteadyStor
     }
 }
 
+TEST(RealtimePortStateTransition, RejectedCompositionLeavesOtherReaderInSteadyStorage)
+{
+    using namespace iv;
+    using namespace iv::graph_jit;
+    using enum RealtimePortStateRole;
+    using enum InheritedRealtimePortStateRealization;
+    auto const reader = requirement(1, 4, PortKind::sample,
+        PortDirection::input, sequential_input_history, "reader", "in", 0);
+    auto const producer = requirement(2, 4, PortKind::sample,
+        PortDirection::output, tick_output_history, "producer", "out", 0);
+    auto const sum = requirement(3, 8, PortKind::sample,
+        PortDirection::input, sequential_input_history, "sum", "in", 0);
+    RealtimePortStateRequirements before{.states = {reader, producer}};
+    RealtimePortStateRequirements after{.states = {reader, producer, sum}};
+    RealtimePortStateRealizations old_views{
+        .sample_states = {direct_sample(0, 64), direct_sample(1, 128)}};
+    auto next_reader = direct_sample(0, 512);
+    auto next_producer = direct_sample(1, 1024);
+    SampleRealtimePortStateRealization next_sum{
+        .requirement_index = 2,
+        .retained_access = SampleRealtimePortStateAccess::composed,
+        .composition_sources = {
+            {.storage = next_reader.retained_sources.front()},
+            {.storage = next_producer.retained_sources.front()},
+        },
+    };
+    RealtimePortStateRealizations new_views{
+        .sample_states = {next_reader, next_producer, next_sum}};
+
+    auto planned = plan_realtime_port_state_transition(
+        before, old_views, after, new_views);
+    ASSERT_TRUE(planned) << (planned ? "" : planned.error());
+    ASSERT_EQ(planned->sample_states.size(), 3u);
+    // The new composition needs both targets. The producer owns the second
+    // one, so the composition cannot also displace the reader on the first.
+    EXPECT_EQ(planned->sample_states[0].inherited_state_realization,
+        transfer_to_steady_storage);
+    EXPECT_EQ(planned->sample_states[1].inherited_state_realization,
+        transfer_to_steady_storage);
+    EXPECT_EQ(planned->sample_states[2].inherited_state_realization,
+        transition_only_storage);
+    ASSERT_EQ(planned->sample_transfers.size(), 2u);
+    EXPECT_EQ(planned->sample_transfers[0].transition_index, 0u);
+    EXPECT_EQ(planned->sample_transfers[1].transition_index, 1u);
+}
+
 TEST(RealtimePortStateTransition, ComposedTransferReadsOnlyFinalizedSourceWindows)
 {
     using namespace iv;
@@ -1284,8 +1330,25 @@ TEST(
         planned->event_transfers[1].target_storage.node_storage_offset);
 }
 
-TEST(RealtimePortStateTransition, UnsupportedEventTypeChangeStartsFresh)
+TEST(RealtimePortStateTransition, SelectsEventCutoverByTypeAndSourceIndices)
 {
+    using iv::EventTypeId;
+    using iv::EventConversionRegistry;
+    using Mode = iv::graph_jit::InheritedRealtimePortStateRealization;
+    struct Case {
+        EventTypeId from;
+        EventTypeId to;
+        bool indexed_target;
+        Mode expected;
+    };
+    Case const cases[] = {
+        {EventTypeId::trigger, EventTypeId::midi, false, Mode::fresh_state},
+        {EventTypeId::trigger, EventTypeId::midi, true, Mode::fresh_state},
+        {EventTypeId::midi, EventTypeId::trigger, true,
+            Mode::transition_only_storage},
+        {EventTypeId::midi, EventTypeId::trigger, false,
+            Mode::transfer_to_steady_storage},
+    };
     iv::graph_jit::RealtimePortStateRequirements previous{
         .states = {requirement(
             1,
@@ -1299,26 +1362,69 @@ TEST(RealtimePortStateTransition, UnsupportedEventTypeChangeStartsFresh)
     };
     auto current = previous;
     current.states[0].configured_port.node_bundle_handle = 9;
-    iv::graph_jit::RealtimePortStateRealizations previous_realizations{
+    for (auto const& test : cases) {
+        SCOPED_TRACE(test.indexed_target);
+        SCOPED_TRACE(static_cast<int>(test.from));
+        iv::graph_jit::RealtimePortStateRealizations previous_realizations{
+            .event_states = {direct_event(0, 128, test.from)},
+        };
+        iv::graph_jit::RealtimePortStateRealizations current_realizations{
+            .event_states = {direct_event(0, 640, test.to)},
+        };
+        if (test.indexed_target) {
+            auto& state = current_realizations.event_states.front();
+            state.retained_storage->has_source_indices = true;
+            state.retained_storage->source_indices_relative_offset = 160;
+        }
+
+        auto planned = iv::graph_jit::plan_realtime_port_state_transition(
+            previous, previous_realizations, current, current_realizations);
+
+        ASSERT_TRUE(planned) << (planned ? std::string{} : planned.error());
+        ASSERT_EQ(planned->event_states.size(), 1u);
+        EXPECT_EQ(planned->event_states[0].inherited_state_realization,
+            test.expected);
+        if (test.expected != Mode::transfer_to_steady_storage) {
+            EXPECT_TRUE(planned->event_transfers.empty());
+            continue;
+        }
+        ASSERT_EQ(planned->event_transfers.size(), 1u);
+        auto const& conversion = planned->event_transfers[0].source_conversion;
+        ASSERT_TRUE(conversion);
+        auto const expected = EventConversionRegistry::plan(test.from, test.to);
+        EXPECT_EQ(*conversion, expected);
+    }
+}
+
+TEST(RealtimePortStateTransition, ClearsFreshEventInputWindowAfterTypeChange)
+{
+    using namespace iv::graph_jit;
+    RealtimePortStateRequirements previous{
+        .states = {requirement(
+            1, 0, iv::PortKind::event, PortDirection::input,
+            RealtimePortStateRole::sequential_input_history,
+            "node", "events", std::nullopt)},
+    };
+    auto current = previous;
+    current.states[0].extent_samples = 8;
+    RealtimePortStateRealizations before{
         .event_states = {direct_event(0, 128, iv::EventTypeId::trigger)},
     };
-    iv::graph_jit::RealtimePortStateRealizations current_realizations{
+    RealtimePortStateRealizations after{
         .event_states = {direct_event(0, 640, iv::EventTypeId::midi)},
     };
 
-    auto planned = iv::graph_jit::plan_realtime_port_state_transition(
-        previous,
-        previous_realizations,
-        current,
-        current_realizations);
-
-    ASSERT_TRUE(planned.has_value())
-        << (planned ? std::string{} : planned.error());
+    auto planned =
+        plan_realtime_port_state_transition(previous, before, current, after);
+    ASSERT_TRUE(planned) << (planned ? "" : planned.error());
     ASSERT_EQ(planned->event_states.size(), 1u);
-    EXPECT_EQ(
-        planned->event_states[0].inherited_state_realization,
-        iv::graph_jit::InheritedRealtimePortStateRealization::fresh_state);
-    EXPECT_TRUE(planned->event_transfers.empty());
+    ASSERT_EQ(planned->event_transfers.size(), 1u);
+    auto const& transfer = planned->event_transfers.front();
+    EXPECT_EQ(transfer.source_access, EventRealtimePortStateAccess::immutable_empty);
+    EXPECT_EQ(transfer.inherited_begin, transfer.inherited_end);
+    EXPECT_EQ(transfer.target_begin, -8);
+    EXPECT_EQ(transfer.target_end, 0);
+    EXPECT_FALSE(transfer.source_conversion);
 }
 
 TEST(RealtimePortStateTransition, UsesPaceCursorsAcrossPaceChangeAndGlobalJump)
@@ -1804,21 +1910,94 @@ TEST(RealtimePortStateTransition, RejectsDuplicateStableIdentity)
         "node",
         "in",
         0);
-    iv::graph_jit::RealtimePortStateRequirements previous{
+    iv::graph_jit::RealtimePortStateRequirements repeated{
         .states = {duplicated, duplicated},
     };
-    iv::graph_jit::RealtimePortStateRequirements current{
+    iv::graph_jit::RealtimePortStateRequirements single{
         .states = {duplicated},
     };
 
-    auto planned = iv::graph_jit::plan_realtime_port_state_transition(
-        previous,
-        realizations_for(previous),
-        current,
-        realizations_for(current));
+    for (bool duplicate_predecessor : {true, false}) {
+        auto const& prior = duplicate_predecessor ? repeated : single;
+        auto const& next = duplicate_predecessor ? single : repeated;
+        auto const planned = iv::graph_jit::plan_realtime_port_state_transition(
+            prior, realizations_for(prior), next, realizations_for(next));
 
-    ASSERT_FALSE(planned.has_value());
-    EXPECT_NE(planned.error().find("duplicate stable identity"), std::string::npos);
+        ASSERT_FALSE(planned.has_value());
+        auto const generation = duplicate_predecessor ? "previous" : "current";
+        EXPECT_TRUE(planned.error().starts_with(generation));
+        EXPECT_NE(planned.error().find("duplicate stable identity"),
+            std::string::npos);
+    }
+}
+
+TEST(RealtimePortStateTransition, FreshContinuousValuesNeedOnlyContinuousViews)
+{
+    using namespace iv::graph_jit;
+    auto event = requirement(1, 2, iv::PortKind::event, PortDirection::input,
+        RealtimePortStateRole::sequential_input_history, "node", "events",
+        std::nullopt);
+    auto input = requirement(1, 4, iv::PortKind::sample, PortDirection::input,
+        RealtimePortStateRole::sequential_input_history, "node", "signal", 0);
+    auto output = requirement(2, 4, iv::PortKind::sample, PortDirection::output,
+        RealtimePortStateRole::tick_output_history, "source", "out", 0);
+    RealtimePortStateRequirements requirements{.states = {event, input}};
+    auto state = direct_sample(1, 128);
+    auto const neutral = sample_value_bytes(iv::Sample{0.5f});
+    state.neutral_value = neutral;
+    RealtimePortStateRealizations views{.sample_states = {std::move(state)}};
+
+    auto fresh = plan_fresh_sample_storage_values(requirements, views);
+    ASSERT_TRUE(fresh) << (fresh ? "" : fresh.error());
+    ASSERT_EQ(fresh->size(), 1u);
+    EXPECT_EQ(fresh->front().node_storage_offset, 128u);
+    EXPECT_EQ(fresh->front().value, neutral);
+
+    requirements.states.push_back(std::move(output));
+    views.sample_states.push_back(direct_sample(2, 128));
+    auto shared = plan_fresh_sample_storage_values(requirements, views);
+    ASSERT_TRUE(shared) << (shared ? "" : shared.error());
+    EXPECT_TRUE(shared->empty());
+}
+
+TEST(RealtimePortStateTransition, FreshOutputKeepsCompatibleReaderInSteadyStorage)
+{
+    using namespace iv::graph_jit;
+    auto const inherited = requirement(1, 8, iv::PortKind::sample,
+        PortDirection::input, RealtimePortStateRole::sequential_input_history,
+        "existing_reader", "in", 0);
+    auto const fresh = requirement(2, 4, iv::PortKind::sample,
+        PortDirection::input, RealtimePortStateRole::sequential_input_history,
+        "new_reader", "in", 0);
+    auto const output = requirement(3, 8, iv::PortKind::sample,
+        PortDirection::output, RealtimePortStateRole::tick_output_history,
+        "new_output", "out", 0);
+    RealtimePortStateRequirements const previous{.states = {inherited}};
+    RealtimePortStateRequirements const current{
+        .states = {inherited, fresh, output},
+    };
+    RealtimePortStateRealizations const before{
+        .sample_states = {direct_sample(0, 64)},
+    };
+    RealtimePortStateRealizations const after{
+        .sample_states = {
+            direct_sample(0, 512), direct_sample(1, 512), direct_sample(2, 512),
+        },
+    };
+
+    auto planned = plan_realtime_port_state_transition(
+        previous, before, current, after);
+    ASSERT_TRUE(planned) << (planned ? "" : planned.error());
+    ASSERT_EQ(planned->sample_states.size(), 2u);
+    using Mode = InheritedRealtimePortStateRealization;
+    EXPECT_EQ(planned->sample_states[0].inherited_state_realization,
+        Mode::transition_only_storage);
+    EXPECT_EQ(planned->sample_states[1].inherited_state_realization,
+        Mode::transfer_to_steady_storage);
+    ASSERT_EQ(planned->sample_transfers.size(), 1u);
+    EXPECT_EQ(planned->sample_transfers[0].transition_index, 1u);
+    EXPECT_EQ(planned->sample_transfers[0].target_storage.node_storage_offset,
+        512u);
 }
 
 TEST(RealtimePortStateTransition, RejectsStableIdentityRequirementMismatch)

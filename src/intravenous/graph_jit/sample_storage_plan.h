@@ -411,12 +411,29 @@ struct SampleStoragePlan {
     }
 };
 
+struct SampleStorageRoutes {
+    std::span<SampleConnectionPlan const> original;
+    std::span<SampleConnectionPlan const* const> replacements{};
+
+    /// Return the number of routes in the normalized connection inventory.
+    std::size_t size() const noexcept { return original.size(); }
+
+    /// Read the prepared route, borrowing the original when it is unchanged.
+    /// @param index Index into the normalized connection inventory.
+    SampleConnectionPlan const& operator[](std::size_t index) const
+    {
+        if (replacements.empty() || !replacements[index])
+            return original[index];
+        return *replacements[index];
+    }
+};
+
 // The Sample routes used for storage can differ from the semantic connections
 // in the analysis. Their indices must match the original connections because
 // producer groups and the returned bindings refer to those indices.
 struct SampleStorageConnections {
     ConnectionAnalysisPlan const& analysis;
-    std::span<SampleConnectionPlan const> sample_connections = analysis.sample_connections;
+    SampleStorageRoutes sample_connections{analysis.sample_connections};
     TickCallbackOrder const& order = analysis.schedule.callback_order;
 };
 

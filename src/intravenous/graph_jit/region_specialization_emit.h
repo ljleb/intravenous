@@ -67,6 +67,14 @@ emit_region_specialization(
     std::string const& function_name,
     std::span<std::string const> tick_blocks);
 
+// Emits a region using the request and workspace checked during lowering.
+std::expected<RegionSpecializationWorkspaceContents, std::string>
+emit_region_specialization(
+    llvm::Module& module,
+    PreparedRegionSpecializationRequest const& prepared,
+    std::string const& function_name,
+    std::span<std::string const> tick_blocks);
+
 // Replaces every load in function_name whose address resolves, through the
 // workspace argument and contents' pointer fields, to a known workspace field
 // with that field's value. The reflected ABI passes the context and bindings

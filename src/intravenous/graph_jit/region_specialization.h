@@ -3,9 +3,11 @@
 #include <intravenous/node/code_key.h>
 
 #include <cstddef>
+#include <expected>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -171,10 +173,11 @@ struct RegionSpecializationStepRequest {
     // The step's binding-template bytes: its
     // ReflectedContinuousInputPortBinding and
     // ReflectedContinuousOutputPortBinding arrays and its
-    // ReflectedNodeTickContext. Every pointer field is zero.
-    std::vector<std::byte> inputs{};
-    std::vector<std::byte> outputs{};
-    std::vector<std::byte> context{};
+    // ReflectedNodeTickContext. Every pointer field is zero. The caller
+    // keeps the bytes alive through request validation and code emission.
+    std::span<std::byte const> inputs{};
+    std::span<std::byte const> outputs{};
+    std::span<std::byte const> context{};
     std::vector<RegionSpecializationImmutableInput> immutable_inputs{};
     std::vector<RegionSpecializationBeginIndex> begin_indices{};
     std::vector<RegionSpecializationOperation> operations_before{};
@@ -218,10 +221,23 @@ std::string region_specialization_structure_key(
 std::optional<std::size_t> region_specialization_workspace_size(
     RegionSpecializationRequest const& request) noexcept;
 
+// A validated request and its measured workspace. Removing immutable input
+// values after grouping preserves validation and the workspace layout.
+struct PreparedRegionSpecializationRequest {
+    RegionSpecializationRequest const& request;
+    std::size_t workspace_size;
+};
+
+std::expected<PreparedRegionSpecializationRequest, std::string>
+prepare_region_specialization_request(
+    RegionSpecializationRequest const& request);
+
 struct RegionSpecializationCode {
     RegionSpecializationFunction function = nullptr;
     // Keeps the compiled code alive while a realtime root plan uses it.
     std::shared_ptr<void const> lifetime{};
+    // Compiler-local cache reference, used only while assembling this root.
+    std::size_t cache_slot = 0;
 };
 
 // Supplies compiled region specializations to the realtime root builder.
@@ -230,7 +246,11 @@ class RegionSpecializationProvider {
 public:
     virtual ~RegionSpecializationProvider() = default;
     virtual std::optional<RegionSpecializationCode> region_specialization(
-        RegionSpecializationRequest const& request) = 0;
+        PreparedRegionSpecializationRequest const& request,
+        std::string key) = 0;
+    // Count a later region using this group's code or interpreter fallback.
+    virtual void region_specialization_reused(
+        std::optional<RegionSpecializationCode> const& code) = 0;
     // A candidate region that the root builder keeps on the interpreter
     // without requesting a specialization, and why.
     virtual void region_kept_on_interpreter(std::string const& reason) = 0;

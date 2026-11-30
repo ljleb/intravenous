@@ -49,6 +49,20 @@ TEST_F(GraphJitRuntimeFixture, LiveOutputObservationUsesTheProducedWindowWithout
     GraphExecutor executor(resources);
     ASSERT_EQ(executor.stage(compiled.compiled_graph), GraphExecutorStageResult::accepted);
     ASSERT_TRUE(executor.activate_pending(index(3)));
+    auto const& code = *compiled.compiled_graph;
+    ProjectGraphRealtimeObservationRequest update{
+        .execution_generation = 701, .update = code.observations};
+    auto& requested = std::get<CompiledObservationPlan>(update.update);
+    ASSERT_EQ(requested.probes.size(), 1u);
+    EXPECT_TRUE(
+        GraphExecutor::can_attach_realtime_observations(code, requested));
+    ASSERT_TRUE(executor.stage_observation_update(update));
+    auto duplicate = requested.probes.front();
+    duplicate.id = 18;
+    requested.probes.push_back(std::move(duplicate));
+    EXPECT_FALSE(
+        GraphExecutor::can_attach_realtime_observations(code, requested));
+    EXPECT_FALSE(executor.stage_observation_update(update));
     executor.tick_block(index(3), 32);
     auto const* frame = executor.collect_observations();
     ASSERT_NE(frame, nullptr);
@@ -141,6 +155,22 @@ TEST_F(GraphJitRuntimeFixture, EarlyTickKeepsTwoReservedSampleBlocksInDeviceOrde
     auto const& compiled = *graph.compiled_graph;
     auto const* root = compiled.root_operations.tick_block.plan.get();
     ASSERT_TRUE(graph_jit::has_early_tick(root));
+    auto const patch_count = [](auto const& part) {
+        std::size_t count = 0;
+        for (auto range : part.pointers) count += range.count;
+        return count;
+    };
+    auto const early_patches = patch_count(root->early_preparation);
+    auto const live_patches = patch_count(root->foreground_preparation);
+    EXPECT_GT(early_patches, 0u);
+    EXPECT_GT(live_patches, 0u);
+    EXPECT_LE(early_patches + live_patches, root->binding_pointers.size());
+    for (auto const early : root->early_preparation.pointers) {
+        for (auto const live : root->foreground_preparation.pointers) {
+            EXPECT_TRUE(early.begin + early.count <= live.begin
+                || live.begin + live.count <= early.begin);
+        }
+    }
     std::array<Sample, 8> output{};
     resources.system_audio = {
         .owner = &output,

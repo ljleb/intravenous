@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -493,6 +494,7 @@ sequential_connection_coverage(
     std::optional<bool> realtime_component = {});
 
 class StructuralEventRoutes;
+class StructuralSampleRoutes;
 
 // The scheduled routes and port subsets needed to plan background storage
 // and invocation bindings. The connection map stays compiler-local.
@@ -518,7 +520,8 @@ public:
         ConfiguredBundleInventory configured_bundles = {},
         std::span<std::optional<StableConcreteNodeId> const> identities = {},
         std::vector<GraphJitConnectionReference>* feedback_connections = nullptr,
-        StructuralEventRoutes* prepared_event_routes = nullptr);
+        StructuralEventRoutes* prepared_event_routes = nullptr,
+        StructuralSampleRoutes* prepared_sample_routes = nullptr);
 
     BackgroundEvaluationPlan const& background_topology() const noexcept
     {
@@ -552,12 +555,6 @@ std::expected<ConnectionAnalysisPlan, std::string> plan_background_bindings(
 // Compute storage lifetimes only after the candidate passes batch preflight.
 void plan_producer_live_intervals(
     ConnectionAnalysisPlan const& plan, TickCallbackOrder& order);
-
-// Choose the project-sample lead for each input from its authored producers.
-std::expected<std::vector<std::size_t>, std::string> resolve_tick_preparation_leads(
-    ConfiguredGraph const& graph,
-    std::span<NodeBundlePortId const> inputs,
-    std::size_t kernel_block_size);
 
 // Pure host-side topology/temporal/storage-requirement analysis. It does not
 // require LLVM or resolved package implementations and is intentionally usable
@@ -593,16 +590,34 @@ std::string raw_region_node_identity_text(
     NodeBundleHandle bundle);
 std::string owned_raw_region_identity(std::string identity);
 
-// A retained input timeline may combine several channel-specific semantic
-// state requirements in one raw region. Its raw migration identity therefore
-// names the stable input port and role, while the storage planner appends the
-// current physical shape. Anonymous inputs and zero-history inputs deliberately
-// return no identity: their generation-local bundle/port coordinate must never
-// become cross-generation identity.
-std::expected<std::string, std::string> input_timeline_migration_identity(
-    RealtimePortStateRequirements const& requirements,
-    NodeBundlePortId configured_port,
-    std::string_view prefix);
+// A retained input timeline can combine several channel histories. Its
+// migration identity names the stable port and role shared by the channels.
+// Storage planning can append physical shape to this name.
+class InputTimelineIdentities {
+public:
+    explicit InputTimelineIdentities(
+        RealtimePortStateRequirements const& requirements);
+
+    std::expected<std::string_view, std::string> get(NodeBundlePortId port);
+
+private:
+    struct History {
+        StableRealtimePortStateId const* stable = nullptr;
+        bool anonymous = false;
+        std::string_view error;
+        std::optional<std::string> name;
+
+        void include(RealtimePortStateRequirement const& requirement);
+        std::expected<std::string_view, std::string> identity(PortKind kind);
+    };
+
+    using Histories = std::map<NodeBundlePortId, History, NodeBundlePortIdLess>;
+
+    RealtimePortStateRequirements const& requirements_;
+    std::optional<Histories> histories_;
+
+    void index_histories();
+};
 
 // The parts that can identify one detach() across graph revisions. A detach
 // is not a node: it is identified by its producer port when that tells it

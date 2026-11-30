@@ -239,9 +239,7 @@ TEST(RegionSpecializationSubstitution, EmitsModuleInputResolutionWithoutPackageC
     using namespace iv;
     using namespace iv::graph_jit;
     auto bytes = [](auto const& record) {
-        std::vector<std::byte> result(sizeof(record));
-        std::memcpy(result.data(), &record, sizeof(record));
-        return result;
+        return std::as_bytes(std::span{&record, 1});
     };
     ReflectedContinuousInputPortBinding input{};
     ReflectedContinuousOutputPortBinding output{};
@@ -281,7 +279,6 @@ TEST(RegionSpecializationSubstitution, EmitsModuleInputResolutionWithoutPackageC
     auto const absent_key = region_specialization_key(request);
     auto const absent_structure = region_specialization_structure_key(request);
     input.upstream_coverage.full = true;
-    request.steps[0].inputs = bytes(input);
     EXPECT_NE(region_specialization_key(request), absent_key);
     EXPECT_NE(region_specialization_structure_key(request), absent_structure);
 
@@ -289,7 +286,6 @@ TEST(RegionSpecializationSubstitution, EmitsModuleInputResolutionWithoutPackageC
     auto const coverage_offset = offsetof(ReflectedContinuousInputPortBinding, upstream_coverage);
     EXPECT_NE(emitted->known[coverage_offset + offsetof(SequentialInputCoverage, full)], 0u);
     input.upstream_coverage.full = false;
-    request.steps[0].inputs = bytes(input);
     request.steps[0].stages_manual_controls = true;
     auto staged = emit_region_specialization(module, request, "staged_input", symbols);
     ASSERT_TRUE(staged) << staged.error();

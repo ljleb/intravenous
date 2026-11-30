@@ -85,6 +85,17 @@ void added_event_consumer_module(iv::GraphBuilder& graph, bool added = false)
 }
 IV_MODULE("iv.test.graph_jit.state_context.added_event_consumer_module", added_event_consumer_module, "Added event consumer module");
 
+void parallel_added_event_consumers(iv::GraphBuilder& graph, bool added = false)
+{
+    (void)graph.node<
+        "iv.test.graph_jit.state_context.added_event_consumer_module">(added);
+    (void)graph.node<
+        "iv.test.graph_jit.state_context.added_event_consumer_module">(added);
+    graph.outputs();
+}
+IV_MODULE("iv.test.graph_jit.state_context.parallel_added_event_consumers",
+    parallel_added_event_consumers, "Parallel added event consumers");
+
 // A sample input and a trigger input, which latency compensation aligns:
 // records the trigger positions each call reads.
 struct CompensatedTriggerProbe {

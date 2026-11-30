@@ -1277,10 +1277,12 @@ TEST(GraphJitConnectionPlan, NamedPortsKeepTheirMigrationIdentityWhenIndicesMove
     }
     auto const& old_input = previous.front().configured_port;
     auto const new_input = NodeBundlePortId{old_input.node_bundle_handle, old_input.port_kind, 1};
-    auto const old_timeline = graph_jit::detail::input_timeline_migration_identity(
-        before->realtime_port_states, old_input, "timeline");
-    auto const new_timeline = graph_jit::detail::input_timeline_migration_identity(
-        after->realtime_port_states, new_input, "timeline");
+    graph_jit::detail::InputTimelineIdentities old_ids(
+        before->realtime_port_states);
+    graph_jit::detail::InputTimelineIdentities new_ids(
+        after->realtime_port_states);
+    auto const old_timeline = old_ids.get(old_input);
+    auto const new_timeline = new_ids.get(new_input);
     ASSERT_TRUE(old_timeline) << old_timeline.error();
     ASSERT_TRUE(new_timeline) << new_timeline.error();
     EXPECT_FALSE(old_timeline->empty());
@@ -2341,9 +2343,15 @@ TEST(GraphJitConnectionPlan, RejectsImplicitCycles)
         .dynamic = true,
         .override_connections = true,
     });
-    auto overridden = build_connection_analysis_plan(configured, 64);
+    auto ports = graph_jit::resolve_port_realization(configured);
+    ASSERT_TRUE(ports);
+    std::vector<GraphJitConnectionReference> feedback;
+    auto overridden = graph_jit::detail::ConnectionTopology::build(
+        configured, *ports, 64, {}, {}, {}, &feedback);
     ASSERT_FALSE(overridden);
     EXPECT_EQ(overridden.error(), plan.error());
+    EXPECT_EQ(feedback, (std::vector<GraphJitConnectionReference>{
+        {PortKind::sample, 0}, {PortKind::sample, 1}}));
 
     GraphBuilder event_graph;
     auto event_first = details::configure_concrete_node<PlainEventPass>(event_graph);
@@ -2353,10 +2361,14 @@ TEST(GraphJitConnectionPlan, RejectsImplicitCycles)
     event_graph.outputs();
 
     auto event_configured = std::move(event_graph).finish();
-    auto event_plan = build_connection_analysis_plan(
-        event_configured, 64);
+    auto event_ports = graph_jit::resolve_port_realization(event_configured);
+    ASSERT_TRUE(event_ports);
+    auto event_plan = graph_jit::detail::ConnectionTopology::build(
+        event_configured, *event_ports, 64, {}, {}, {}, &feedback);
     ASSERT_FALSE(event_plan.has_value());
     EXPECT_NE(event_plan.error().find("implicit cycle"), std::string::npos);
+    EXPECT_EQ(feedback, (std::vector<GraphJitConnectionReference>{
+        {PortKind::event, 0}, {PortKind::event, 1}}));
 }
 
 TEST(GraphJitConnectionPlan, RejectsDetachThatDoesNotBreakCycle)

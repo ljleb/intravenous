@@ -7,7 +7,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -72,6 +74,7 @@ struct PrimitiveExecutionStep {
     NodeBundleHandle bundle = 0;
     std::size_t configuration_index = 0;
     std::size_t storage_index = 0;
+    std::size_t region = 0;
     // Maximum block size accepted by this primitive. The realtime root uses
     // this as the single invocation-slicing boundary for both tick and skip.
     std::size_t maximum_block_size = 0;
@@ -137,6 +140,8 @@ struct ExecutionReadyGroupPlan {
     std::vector<std::size_t> primitive_steps{};
     std::vector<std::size_t> cyclic_regions{};
     bool run_ahead = false;
+    // Finalized after the root installs its native region specializations.
+    bool run_independent_regions = false;
 };
 
 struct ExecutionPlan {
@@ -144,8 +149,17 @@ struct ExecutionPlan {
     // is configured-bundle order; connection-aware scheduling will later replace
     // that provisional order without changing the realtime-root boundary.
     std::vector<PrimitiveExecutionStep> primitive_steps{};
-    std::vector<ExecutionRegionPlan> regions{};
+    // Region membership and region-scoped operations are identical in steady
+    // and cutover plans, including when cutover splits a ready group.
+    std::shared_ptr<std::vector<ExecutionRegionPlan> const> region_storage{};
     std::vector<ExecutionReadyGroupPlan> ready_groups{};
+
+    /// View the accepted execution regions in schedule order.
+    [[nodiscard]] std::span<ExecutionRegionPlan const> regions() const noexcept
+    {
+        if (!region_storage) return {};
+        return *region_storage;
+    }
 };
 
 

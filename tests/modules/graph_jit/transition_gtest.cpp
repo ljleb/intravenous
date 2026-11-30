@@ -1,5 +1,7 @@
 #include "test_support.h"
 
+#include <intravenous/graph_jit/realtime/root_plan.h>
+
 #include <chrono>
 #include <thread>
 
@@ -2781,6 +2783,16 @@ TEST_F(GraphJitRuntimeFixture, CompatibleCodeReplacesSteadyCodeOfGenerationWithT
     ASSERT_TRUE(cutover.compiled_graph->cutover);
     ASSERT_NE(
         cutover.compiled_graph->root_operations.transition_tick_block, nullptr);
+    auto const& roots = cutover.compiled_graph->root_operations;
+    ASSERT_NE(roots.tick_block.plan, roots.transition_tick_block.plan);
+    ASSERT_TRUE(roots.tick_block.plan->node_configurations);
+    EXPECT_EQ(roots.tick_block.plan->node_configurations,
+        roots.transition_tick_block.plan->node_configurations);
+    auto const& steady_execution = roots.tick_block.plan->execution;
+    auto const& cutover_execution = roots.transition_tick_block.plan->execution;
+    auto const& regions = steady_execution.region_storage;
+    ASSERT_TRUE(regions);
+    EXPECT_EQ(regions, cutover_execution.region_storage);
     EXPECT_FALSE(cutover.compiled_graph->cutover->transition_realizations.sample_states.empty());
     ASSERT_GT(
         cutover.compiled_graph->node_layout.storage_size,
@@ -3053,6 +3065,59 @@ TEST_F(GraphJitRuntimeFixture, AddedEventConsumerReadsNoEventsFromBeforeItsCutov
     EXPECT_EQ(added.event_counts[2], 6u);
     EXPECT_EQ(added.first_times[2], 69u);
     EXPECT_EQ(added.last_times[2], 209u);
+}
+
+TEST_F(GraphJitRuntimeFixture, EventInputCutoverSharesMergeScratch)
+{
+    constexpr auto module =
+        "iv.test.graph_jit.state_context.parallel_added_event_consumers";
+    bool without = false;
+    bool with = true;
+    std::array before{iv::details::configuration_argument(without)};
+    std::array after{iv::details::configuration_argument(with)};
+    auto predecessor = configured_module_graph_with_arguments(
+        *revision, module, before);
+    auto successor = configured_module_graph_with_arguments(
+        *revision, module, after);
+
+    constexpr std::int64_t cutover = 64;
+    run_across_graph_edit(
+        *jit, definitions, resources, predecessor, successor, 454,
+        cutover, cutover + 192,
+        [&](iv::CompiledGraph const& compiled, iv::NodeStorage const& storage,
+            std::int64_t begin) {
+            if (begin != cutover) return;
+            auto const& roots = compiled.root_operations;
+            ASSERT_TRUE(roots.transition_tick_block.plan);
+            auto const& steady = roots.tick_block.plan->event_ports;
+            auto const& transition =
+                roots.transition_tick_block.plan->event_ports;
+            auto const count = steady.transient_allocations.size();
+            auto const allocations =
+                std::span{transition.transient_allocations};
+            ASSERT_EQ(allocations.size(), count + 2);
+            auto const& first = allocations[count];
+            auto const& second = allocations[count + 1];
+            EXPECT_EQ(first.region_relative_offset,
+                second.region_relative_offset);
+            EXPECT_EQ(transition.transient_arena_size,
+                first.region_relative_offset
+                    + std::max(first.size_bytes, second.size_bytes));
+            auto const& nodes = compiled.node_layout.nodes;
+            std::size_t found = 0;
+            for (std::size_t i = 0; i < nodes.size(); ++i) {
+                using State = RetainedMidiConsumerProbeStateMirror;
+                if (nodes[i].state_size != sizeof(State)) continue;
+                auto const* state =
+                    static_cast<State const*>(storage.state_ptr(i));
+                EXPECT_EQ(state->calls, 2u);
+                EXPECT_EQ(state->event_counts[1], 6u);
+                EXPECT_EQ(state->first_times[1], 5u);
+                EXPECT_EQ(state->last_times[1], 81u);
+                ++found;
+            }
+            EXPECT_EQ(found, 2u);
+        });
 }
 
 // The converted node's left channel mixes the temporal and converted outputs,

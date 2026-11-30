@@ -4,10 +4,12 @@
 #include <intravenous/graph/port_ids.h>
 #include <intravenous/node/port_constraints.h>
 
+#include <compare>
 #include <cstddef>
 #include <expected>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -37,8 +39,26 @@ struct ResolvedContinuousPortRealization {
     std::size_t preparation_lead = 0;
     CoverageOrdering ordering = CoverageOrdering::unspecified;
 
-    constexpr bool operator==(
-        ResolvedContinuousPortRealization const&) const = default;
+private:
+    constexpr auto contract() const
+    {
+        return std::tuple{value_type, size, sample_support,
+            local_pace.exponent(), absolute_pace.exponent(), history,
+            latency, preparation_lead, ordering};
+    }
+
+public:
+    constexpr auto operator<=>(
+        ResolvedContinuousPortRealization const& other) const
+    {
+        return contract() <=> other.contract();
+    }
+
+    constexpr bool operator==(ResolvedContinuousPortRealization const& other)
+        const
+    {
+        return contract() == other.contract();
+    }
 };
 
 struct ResolvedEventPortRealization {
@@ -46,7 +66,7 @@ struct ResolvedEventPortRealization {
     std::size_t latency = 0;
     CoverageOrdering ordering = CoverageOrdering::unspecified;
 
-    constexpr bool operator==(
+    constexpr auto operator<=>(
         ResolvedEventPortRealization const&) const = default;
 };
 
@@ -100,6 +120,10 @@ public:
         std::size_t port) const;
 
     [[nodiscard]] PortPace execution_rate(NodeBundleHandle bundle) const;
+
+    // Lexicographic order of the full resolved callback port contract.
+    [[nodiscard]] std::strong_ordering compare_callback_contracts(
+        NodeBundleHandle left, NodeBundleHandle right) const;
 };
 
 struct ResolvedGraphPorts {

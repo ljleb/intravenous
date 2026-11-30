@@ -5,6 +5,8 @@
 
 namespace iv::graph_jit::detail {
 
+class StructuralSampleRoutes;
+
 struct WireConversionStage {
     NodeBundleHandle bundle;
     iv::details::NodeCompilerOperations operations;
@@ -15,11 +17,15 @@ struct WireConversionStage {
     std::size_t incoming_connection_index;
 };
 
-// Keep every original connection in place. Each source layout is routed to
-// mono in its original value type, then converted before the contributions
-// are combined at the destination. Detach remains on the source side.
-auto expand_wire_conversions(ConfiguredGraph& graph,
-    ResolvedGraphPorts const& resolved)
-    -> std::vector<WireConversionStage>;
+struct ResolvedExpandedGraphPorts {
+    ResolvedPortRealization ports;
+    std::vector<WireConversionStage> wire_conversions;
+};
+
+// Resolve authored types, insert any typed conversions, and finish realizing
+// the final port contracts. Preserve original cable indices and detach.
+std::expected<ResolvedExpandedGraphPorts, std::string>
+resolve_and_expand_wire_conversions(ConfiguredGraph& graph,
+    std::size_t kernel_block_size, StructuralSampleRoutes* routes = nullptr);
 
 } // namespace iv::graph_jit::detail

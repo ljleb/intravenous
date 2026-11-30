@@ -1,5 +1,9 @@
 #include "test_support.h"
 
+#include <intravenous/graph_jit/realtime/root_plan.h>
+
+#include <cstring>
+
 namespace iv::test::graph_jit_tests {
 
 namespace {
@@ -802,6 +806,56 @@ TEST_F(GraphJitRuntimeFixture, NativeTickCallbacksReceiveReadyFrontierBatch)
 
 }
 
+TEST_F(GraphJitRuntimeFixture, StackBudgetPreservesUnrelatedNativeBatch)
+{
+    auto const plain = configured_module_graph(
+        *revision, graph_jit_native_batch_tick_module_id);
+    auto const latency = configured_module_graph(
+        *revision, graph_jit_sample_revision_module_id);
+    ASSERT_TRUE(plain);
+    ASSERT_TRUE(latency);
+    iv::GraphBuilder builder;
+    builder.embed(*latency, "first");
+    builder.embed(*latency, "second");
+    builder.embed(*plain, "unrelated");
+    auto const graph = std::make_shared<iv::ConfiguredGraph const>(
+        std::move(builder).finish());
+
+    // The two revising producers need carry operations. Splitting their
+    // batch lets their scratch buffers fit alongside the unrelated batch.
+    iv::GraphJit budgeted_jit(iv::GraphJitConfig{
+        .sample_rate = 88200,
+        .block_size = 64,
+        .realtime_storage_cost_model = {
+            .stack_budget_bytes = 6u * 64u * sizeof(iv::Sample),
+        },
+        .specialize_regions = false,
+    });
+    auto result = budgeted_jit.compile(iv::GraphJitCompileRequest{
+        .project_generation = 151, .graph = graph, .definitions = definitions,
+    });
+    ASSERT_TRUE(result.succeeded())
+        << (result.diagnostics.empty() ? "" : result.diagnostics.front().message);
+    auto const& compiled = *result.compiled_graph;
+    auto const& layout = compiled.node_layout;
+    auto storage = layout.create_storage(resources);
+    storage.initialize();
+    compiled.root_operations.tick_block(
+        storage.buffer().data(), &empty_tick_invocation, index(41), 32);
+
+    std::size_t probes = 0;
+    for (std::size_t n = 0; n < layout.nodes.size(); ++n) {
+        NativeBatchTickProbeStateMirror probe;
+        if (layout.nodes[n].state_size != sizeof(probe)) continue;
+        std::memcpy(&probe, storage.state_ptr(n), sizeof(probe));
+        if (probe.configured_id != 11 && probe.configured_id != 22) continue;
+        EXPECT_EQ(probe.tick_batch_calls, 1u);
+        EXPECT_EQ(probe.last_lane_count, 2u);
+        ++probes;
+    }
+    EXPECT_EQ(probes, 2u);
+}
+
 TEST_F(GraphJitRuntimeFixture, NativeTickBatchScalarizesAliasedCallbackStorage)
 {
     // The interpreter's native batch path; see
@@ -914,6 +968,13 @@ TEST_F(GraphJitRuntimeFixture, ActivityPartitionsReadyFrontierIntoTickAndSkipBat
                 : compiled.diagnostics.front().message);
     ASSERT_TRUE(compiled.compiled_graph->root_operations.valid());
     ASSERT_EQ(compiled.compiled_graph->node_layout.nodes.size(), 3u);
+
+    auto const& root = *compiled.compiled_graph->root_operations.tick_block.plan;
+    EXPECT_TRUE(root.tracks_activity);
+    EXPECT_FALSE(root.sample_addresses.empty());
+    EXPECT_EQ(root.activity_slots.sample_count, 0u);
+    EXPECT_TRUE(root.activity_slots.sample.empty());
+    EXPECT_TRUE(root.activity_frontiers.empty());
 
     auto storage = compiled.compiled_graph->node_layout.create_storage(resources);
     storage.initialize();

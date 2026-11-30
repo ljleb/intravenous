@@ -701,7 +701,11 @@ TEST_F(GraphJitRuntimeFixture, ModuleManualControlPreservesConversionFanoutAndDe
 
 TEST_F(GraphJitRuntimeFixture, UniformSettledModuleManualInputKeepsImmutableInputBinding)
 {
-    auto compiled = compile_graph(configured_module_manual_fanout(*revision, false, false), 391);
+    auto configured = std::make_shared<iv::ConfiguredGraph>(
+        *configured_module_manual_fanout(*revision, false, false));
+    ASSERT_EQ(configured->manual_controls.size(), 1u);
+    configured->manual_controls.front().settled_value = .625f;
+    auto compiled = compile_graph(std::move(configured), 391);
     ASSERT_TRUE(compiled.succeeded()) << (compiled.diagnostics.empty() ? "" : compiled.diagnostics.front().message);
     auto const& graph = *compiled.compiled_graph;
     // This fixture variant is ordinary fanout without the feedback branch.
@@ -730,9 +734,18 @@ TEST_F(GraphJitRuntimeFixture, UniformSettledModuleManualInputKeepsImmutableInpu
     auto storage = graph.node_layout.create_storage(resources);
     storage.initialize();
     graph.root_operations.tick_block(storage.buffer().data(), &empty_tick_invocation, index(0), 4);
-    auto* state = static_cast<ManualControlSliceProbeStateMirror*>(storage.state_ptr(0));
-    ASSERT_EQ(state->value_count, 4u);
-    for (std::size_t value = 0; value < 4; ++value) EXPECT_FLOAT_EQ(state->values[value], .25f);
+    std::size_t probes = 0;
+    for (std::size_t i = 0; i < graph.node_layout.nodes.size(); ++i) {
+        auto const size = graph.node_layout.nodes[i].state_size;
+        if (size != sizeof(ManualControlSliceProbeStateMirror)) continue;
+        auto const* state = static_cast<ManualControlSliceProbeStateMirror*>(
+            storage.state_ptr(i));
+        ASSERT_EQ(state->value_count, 4u);
+        for (std::size_t sample = 0; sample < 4; ++sample)
+            EXPECT_FLOAT_EQ(state->values[sample], .625f);
+        ++probes;
+    }
+    EXPECT_EQ(probes, 2u);
 }
 
 } // namespace iv::test::graph_jit_tests

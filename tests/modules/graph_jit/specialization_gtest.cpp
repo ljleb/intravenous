@@ -1,5 +1,7 @@
 #include "test_support.h"
 
+#include <intravenous/graph_jit/realtime/root_plan.h>
+
 namespace iv::test::graph_jit_tests {
 
 namespace {
@@ -606,6 +608,25 @@ TEST_F(GraphJitRuntimeFixture, AcyclicRegionWithImmutableHistoryRunsSpecialized)
     EXPECT_EQ(timings.region_specialization_failures, 0u)
         << timings.region_specialization_failure;
     EXPECT_GT(timings.region_specialization_substitutions, 0u);
+
+    auto const& root =
+        *interpreted.compiled_graph->root_operations.tick_block.plan;
+    std::vector<std::size_t> offsets;
+    for (auto const& primitive : root.sample_ports.primitives) {
+        if (primitive.inputs.size() != 3) continue;
+        auto const& offset = primitive.inputs[2];
+        ASSERT_EQ(offset.channels.size(), 1u);
+        auto const storage = offset.channels.front().storage;
+        auto const& address = root.sample_addresses.at(storage);
+        ASSERT_EQ(address.base,
+            iv::graph_jit::realtime::RootAddressBase::immutable);
+        ASSERT_NE(address.immutable, nullptr);
+        offsets.push_back(storage);
+    }
+    ASSERT_EQ(offsets.size(), 2u);
+    EXPECT_NE(offsets[0], offsets[1]);
+    EXPECT_EQ(root.sample_addresses[offsets[0]].immutable,
+        root.sample_addresses[offsets[1]].immutable);
 
     auto specialized_storage =
         specialized.compiled_graph->node_layout.create_storage(resources);

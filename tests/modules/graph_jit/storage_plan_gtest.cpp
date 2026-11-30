@@ -911,9 +911,10 @@ TEST(GraphJitSampleStoragePlan, RealizesDetachedBranchAsPersistentFeedbackRing)
     });
     connections.sample_producer_groups.push_back(group);
 
+    std::array<SampleConnectionPlan const*, 1> const replacements{&feedback};
     auto storage = build_sample_storage_plan({
         .analysis = connections,
-        .sample_connections = {&feedback, 1},
+        .sample_connections = {connections.sample_connections, replacements},
     }, 8);
     ASSERT_TRUE(storage.has_value())
         << (storage ? std::string{} : storage.error());
