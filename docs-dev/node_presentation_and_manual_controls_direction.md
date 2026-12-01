@@ -1,5 +1,9 @@
 # Node Presentation And Manual Controls Direction
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The intended control edits authored logical connection delay, not feedback-cut membership or extra physical buffering. See the revised cable authoring contract below.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/node_presentation_and_manual_controls_direction.md).
+
 > **Communication model:** backend-node typed events, coherent semantic
 > synchronization, Vue presentation bindings, reflected runtime observations,
 > and batched live-subscription constraints are consolidated in
@@ -287,26 +291,27 @@ Selection and hovering do not request graph compilation or an undo entry.
 The wires must not intercept port dragging or hover expansion.
 
 Hold Alt when dropping a new connection or moving an existing end to set the
-connection's feedback detach. The cursor cable and the compatible drop preview
-use dashes while Alt requests a detach. Alt-click an endpoint port to toggle an authored
+connection's authored logical delay. The cursor cable and the compatible drop preview
+use dashes while Alt requests a positive delay. Alt-click an endpoint port to toggle authored delay on a
 connection. If several connections at that port can be toggled, open the port's
 connection chooser. Toggling preserves the connection ID and both endpoint
-selectors. A newly detached connection uses one sample of extra loop latency,
-following `port.detach()` in the [node-reference DSL](./node_ref_dsl_contract.md#expression-rules).
-Draw detached connections dashed with the usual endpoint gradient, including
-a shared wire that contains a detached connection. Error highlighting takes
+selectors. The existing one-sample toggle is a proposed default for the new `.delay(L)` control,
+not a guarantee that the resulting cycle has sufficient slack. See `port.delay(L)` in the [node-reference DSL](./node_ref_dsl_contract.md#expression-rules).
+Draw connections with positive authored delay dashed with the usual endpoint gradient, including
+a shared wire that contains a positive-delay connection. Error highlighting takes
 precedence. Draw pending ordinary wires dotted. GraphJit validates the
-feedback path against the realized graph.
+weighted latency constraints against the realized graph. A rejected edit must not
+silently change the authored delay.
 
-The port connection chooser shows a **Feedback delay** knob on each
-detached connection. The knob and socket use the regular port control layout,
-including the socket cutout around the knob. When a port has one detached
+The port connection chooser shows a **Connection delay** knob on each
+positive-delay connection. The knob and socket use the regular port control layout,
+including the socket cutout around the knob. When a port has one positive-delay
 connection, the same control appears in the port popover. When a row also has
 a manual value knob, it remains available on the other side of the label.
 The delay knob and its enlarged preview use a left-to-right gradient. On an
 input, the gradient runs from saturated green to the socket's yellow. On an
 output, it runs from the socket's blue to saturated green.
-The enlarged preview title uses `Port name | Feedback delay`.
+The enlarged preview title uses `Port name | Connection delay`.
 The editor uses the full display name in knob titles and status hints.
 In a port row it uses the short name when the full name exceeds the available
 width. If neither fits, the row ellipsizes the label. Generated positional

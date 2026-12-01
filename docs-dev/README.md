@@ -33,6 +33,7 @@ The primary application-architecture entry points are:
 - [Node Presentation And Manual Controls Direction](./node_presentation_and_manual_controls_direction.md)
 - [Project Presentation Plugins](./project_presentation_plugins.md)
 - [System Audio Devices Direction](./system_audio_devices_direction.md)
+- [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md) (normative owner decision, 2026-11-30)
 - [Graph JIT Direction](./graph_jit_direction.md)
 - [Realtime / Background Execution, Queues, And Capacity](./realtime_background_execution_and_queues.md)
 - [Runtime Performance Roadmap](./runtime_performance_roadmap.md)

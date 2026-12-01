@@ -1,5 +1,9 @@
 # Scoped GraphBuilder And SubgraphClosure Direction
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> Connection delay metadata must survive scoped closure/import without choosing a local feedback cut. The current detach-specific references describe the pre-migration implementation.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/scoped_graph_builder_and_subgraph_closure_direction.md).
+
 _Status: post-GraphJit/executor direction only. Do not begin this API/state
 migration until GraphJit plus the realtime/background executors have landed as the stable execution
 path and a substantial profiling/optimization iteration has been completed over

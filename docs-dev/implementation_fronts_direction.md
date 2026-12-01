@@ -1,5 +1,9 @@
 # Outstanding Implementation Fronts
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The owner-approved weighted connection-delay change reopens the relevant Front 7 timing work and its dependent storage, revision, background and application boundaries. Dated detach implementation checkpoints below describe the old source and are not requirements for the new feature. See the new coordination entry in Front 7.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/implementation_fronts_direction.md).
+
 > **2026-11-16 normative port/executor update:** [Output Capabilities, Buffer Access, And Background Demand](./output_capabilities_and_background_demand.md)
 > supersedes older wording about output retention, whole-Region materialization,
 > and Tick-only Sequential output declarations in this document. Source-status
@@ -2023,6 +2027,52 @@ known Front 6 correctness work or implementation friction remains, so Front 6 is
 closed. Front 3 is the next dependency-ready correctness front.
 
 ## Front 7: remaining GraphJit and node execution semantics
+
+### Accepted connection-delay redesign (2026-11-30; not implemented)
+
+Normative destination: [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+This is one complete cross-layer feature, not a rename of `detach()` or a relaxation
+of `validate_detached_connections()` in isolation. Source at `c312a8cc` still uses
+explicit necessary feedback cuts. The previous Front 7 implementation and test
+checkpoints below remain evidence about that source.
+
+**Dependency order within the complete feature:**
+
+1. The owner has settled the logical-time contract: one shared trajectory `G`,
+   with each callback observing `G(t - p_v)` in the fixed-rate reference model.
+   Settle remaining pace and callback-quantum constraints, boundary latency,
+   initialization and transition questions. Plan coordinate-strip/transport
+   selection retention across seeks; the previous simultaneous global coordinate
+   is intentionally superseded, while continuous Sequential history is preserved.
+2. Replace the authored connection metadata in GraphBuilder, `ConfiguredGraph`,
+   structural Sample/Event expansion, configured archive, project connection types,
+   persistence and client editing APIs. Preserve per-contribution delay through
+   tile, merge, conversion, output gain and manual-control routes. No compatibility
+   shims are required.
+3. Replace the explicit-cut validation and `FeedForwardLatency` path in GraphJit
+   with one weighted solve over realized dependencies, before callback ordering.
+   Fronts 1 and 2 supply realized timing facts and legal invocation quanta. Derive
+   zero-slack ordering and slicing; do not fix the graph by inserting logical delay.
+4. Use the resolved physical timing in Sample/Event storage and revision planning
+   (Front 6), coverage and prepared delivery (Fronts 3–5), and executor integration
+   (Front 8). Preserve semantic SCC membership independently of scheduling. The
+   existing region and storage identities are implementation evidence, not mandatory
+   shapes for the replacement. Bind each invocation's logical coordinate and
+   transport selection, including pre-seam strips, in foreground and early Tick;
+   preserve original recording addresses and output finalization. Do not turn
+   compensation into an independently advancing node playhead.
+5. Finish project mutation/serialization and editor presentation (Fronts 9, 10,
+   12–15), update in-repository packages/fixtures, assess refactoring, then write
+   semantic regression tests. Front 16 benchmarks the complete implementation,
+   not a partially migrated timing path.
+
+**Status:** design only; no code or tests changed. The fixed-rate mathematical
+criterion and shared trajectory semantics are settled; the remaining cross-domain
+integration questions are open, so this is
+not yet a dependency-ready implementation handoff. There are no observed new build
+errors or measured implementation friction. The source is expected to compile as
+before, but no build has been run for this documentation change.
+
 
 **Primary ownership:** legal authored node/layout constructs that still have explicit
 lowering guards or incomplete runtime scheduling semantics.

@@ -1,5 +1,10 @@
 # Batched Node Callback Direction
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The new weighted timing solution determines causal dependencies and legal scheduling quanta before batching. Do not equate positive authored logical delay with available physical scheduling slack.
+> Bind callback intervals to their logical coordinate strips, not the reference physical block. A transport seam may occur at different physical steps for differently compensated callbacks; do not invent a contiguous `ctx.index` interval across it. Exact paced/batch seam handling remains an integration question.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/batched_node_callbacks_direction.md).
+
 _Status: implementation complete and verified on 2026-10-23. The collaborator's
 full suite passed all 592 tests after the Front 4 background-delivery dependency
 landed. The superseded pre-implementation and intermediate statuses are retained in

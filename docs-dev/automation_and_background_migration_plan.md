@@ -1,5 +1,9 @@
 # Automation And Background Planning Migration
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The weighted timing result must become an input to Sequential coverage projection, source binding and preparation. Historical `.detach()` and route-planning checkpoints remain source status. Do not independently infer a feedback cut in the background planner.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/automation_and_background_migration_plan.md).
+
 _Implementation coordination, 2026-11-15. This is an implementation order, not
 another normative contract. Current source progress is recorded below._
 

@@ -1,5 +1,9 @@
 # Cyclic Automation, Event Projections, And Suspendable Coverage Propagation
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> Stateful semantic feedback SCCs remain non-replayable through ordinary contextual Tick replay. `.delay(L)` changes the timing contract, not this eligibility rule.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/automation_and_suspendable_coverage_direction.md).
+
 _Status: accepted normative design direction (2026-11-15). The implementation in
 `src/intravenous/basic_nodes/automation.h`, the event-port schema, and the
 background scheduler have not yet been migrated to this contract. This document
@@ -437,7 +441,7 @@ workarounds that make those contracts appear implemented when they are not.
 Tick nodes in a feedback SCC have effective full live coverage. The configured
 nodes retain their rules. Explicit semantic SCC membership excludes ordinary
 background Tick replay even when every member is intrinsically replayable.
-An initialized `.detach()` remains part of realtime scheduling. Published
+Stateful feedback remains part of realtime scheduling. Published
 recordings can supply historical data without replaying the feedback producer.
 
 Acyclic Tick nodes apply their output rules. The earlier proof and the mistaken full-only replacement are preserved

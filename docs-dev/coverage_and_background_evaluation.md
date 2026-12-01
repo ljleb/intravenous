@@ -1,5 +1,9 @@
 # Coverage, Random Access, And Background Evaluation
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The new weighted connection timing replaces the explicit feedback-cut validation referred to below. Live coverage and prepared selection follow the logical invocation on the [shared trajectory](./global_indexing.md#sequential-execution-order), including retained pre-seam strips; positional Tock demand remains positional. Full semantic dependencies, recording boundaries and background replay eligibility remain distinct from same-Tick dependencies. The prior lowering descriptions are source status until migration.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/coverage_and_background_evaluation.md).
+
 > **2026-11-17 owner correction:** [Tick input-union coverage and feedback](./tick_input_union_and_feedback_direction.md) governs Tick coverage. Computing a value does not itself establish coverage; the full-live override is local to feedback SCCs. The full-only November 16 wording was erroneous.
 
 [DSP Execution And Storage Glossary](./dsp_execution_storage_glossary.md) defines the vocabulary used here.
@@ -119,7 +123,7 @@ The central rules are:
 > Tock evaluation and coverage/dependency discovery run exclusively off the
 > audio thread. Live Tick Sequential streams produce samples continuously;
 > background-prepared Sequential windows must be ready before realtime use.
-> Stateful `.detach()` feedback is scheduled in realtime, not replayed through
+> Stateful semantic feedback is scheduled in realtime, not replayed through
 > an unresolved background cycle. A cache miss is never an audio-thread request
 > to run Tock, allocate or block.
 
@@ -1311,8 +1315,8 @@ Coverage-shaped and cannot directly feed Region inputs. An unreproducible
 Tick/Sequential/computed stream requires an explicitly authored buffered
 recording boundary for historical Random Access demand. An eligible Tick
 computation may instead be replayed where every upstream dependency is
-reproducible and the replay DAG is acyclic. Feedback `.detach()` is a
-non-replayable history boundary.
+reproducible and the replay DAG is acyclic. Semantic feedback SCCs are
+non-replayable through ordinary contextual Tick replay.
 
 Tock-produced Region or Coverage data feed a Tick consumer's Sequential input
 through prepared bounded windows. The source remains a Region or Coverage output. Realtime Random Access likewise uses only prepared pinned windows
@@ -1520,6 +1524,8 @@ recording even when finalization happens in a later invocation. Producing a live
 monitoring value and authoring a recorded value are not interchangeable.
 
 For `tick_block()`, finalized values follow the physical Sequential execution order.
+The authoring callback's logical coordinate strip determines the persisted address
+under weighted compensation; the current reference playhead does not.
 Within an uninterrupted global-coordinate segment, a block beginning at `B` with `N`
 positions and output latency `L` finalizes `[B - L, B + N - L)`: later blocks may revise
 its newest `L` positions and earlier `L` positions may be finalized in this block.
@@ -1985,9 +1991,8 @@ lowering, and later batching/fusion/vectorization should consume those facts
 instead of rebuilding equivalent graph views.
 
 This is an efficiency rule, not a semantic requirement to collapse distinct graph
-relations into one. Explicit-DAG validation, detach legality, same-Tick
-dependencies, and complete semantic dependency relations answer different
-questions. Detach validation may still require pre-feedback reachability. Share
+relations into one. Weighted latency feasibility, same-Tick dependencies, and
+complete semantic dependency relations answer different questions. Share
 indices/storage/traversal scratch where the edge relation actually matches.
 
 The initial compiler should recompute SCCs from scratch for each graph compilation
@@ -2482,7 +2487,7 @@ recording merely because that planning metadata exists.
    information required by selected snapshots. Recording is a normal
    Tick/Sequential/buffered output, not a third category.
 7. Tick and Tock output shapes are disjoint; realization modes are shared.
-   Tick Sequential production is continuous and its `.detach()` feedback history
+   Tick Sequential production is continuous and its feedback history
    remains non-replayable; Tock and coverage/dependency propagation remain
    on background workers. Realtime consumers use prepared bounded windows.
 8. Contextual Tick replay, where supported, requires deterministic and

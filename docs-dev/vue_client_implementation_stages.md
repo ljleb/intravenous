@@ -1,5 +1,9 @@
 # Vue Client Implementation Stages
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The connection delay API and UI are part of the pending complete timing feature. Dated detach controls and regression results below remain historical implementation checkpoints; they do not constrain the new authoring semantics.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/vue_client_implementation_stages.md).
+
 _Status: implementation coordination, accepted 2026-11-12. This document orders the
 remaining Vue-client and observation work. It is not normative design: the semantic
 contracts remain in

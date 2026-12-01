@@ -1,5 +1,9 @@
 # Project Playback And Presentation Grids
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The accepted shared logical trajectory preserves transport and recording semantics but supersedes simultaneous callback relocation. Startup prehistory and boundary timing remain open; this is not landed behavior. [Previous wording](./historical/connection_delay_before_shared_trajectory_2026-11-30/project_playback_and_presentation_grids_direction.md).
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/project_playback_and_presentation_grids_direction.md).
+
 _Status: normative project transport and foreground/background binding contract.
 The initial playback design was agreed on 2026-11-13; the owner clarified and
 replaced its paused-delivery, coordinate-relocation, recording and readiness
@@ -19,7 +23,8 @@ The superseded paused-suppression and recording interpretations are preserved
 
 The backend owns one applied playback position for the project session.
 The **background playhead** shows that position. The **foreground playhead**
-shows the foreground Tick execution position. Scrolling or zooming a viewport
+shows the reference position of the shared logical Tick trajectory, not necessarily
+the coordinate of every executing callback. Scrolling or zooming a viewport
 does not change either position. Multiple clients observe the same backend
 positions.
 
@@ -55,13 +60,15 @@ executing node graphs:
 
 - The **background playhead** selects project-time background content. It
   advances while running and holds its applied position while paused.
-- The **foreground playhead** gives the starting global index of the next Tick
-  block. Each Tick invocation derives its node-visible `FractionalGlobalIndex`
-  (`ctx.index`) from that coordinate. The foreground playhead advances during
-  successful foreground execution even when paused. Explicit relocation can
-  change its next global coordinate.
+- The **foreground playhead** gives the reference global position of the shared
+  logical Tick trajectory. A compensated Tick invocation derives its node-visible
+  `FractionalGlobalIndex` (`ctx.index`) from the strip of that trajectory belonging
+  to its logical invocation, not necessarily the next reference block. The
+  foreground playhead advances during successful foreground execution even when
+  paused. Explicit relocation inserts one seam in the shared trajectory.
 
-While project playback runs, both trajectories are aligned. During a pause,
+While project playback runs, both trajectories are aligned at the reference
+position; individual callbacks may process earlier logical positions. During a pause,
 load or reset can link the two positions. A manual foreground hold fixes its
 position until it resumes or the graph resets. A third, compiler-owned **physical Sequential cursor** orders
 actually executed values and addresses retained rings/history. It is not a
@@ -93,7 +100,7 @@ a Tick boundary, possibly after preparation):
 | Reset Graph State while background is running | Continues playing | Continues playing in alignment with fresh graph state |
 | Resume/start | Advances from held position | Relocates to held position, then advances |
 | Seek while running | Relocates to destination, continues | Relocates to destination, continues in alignment |
-| Explicit foreground relocation while paused | Unchanged | Relocates the one shared foreground coordinate |
+| Explicit foreground relocation while paused | Unchanged | Inserts a seam in the shared Tick trajectory |
 
 Pausing, seeking, resuming, and explicit foreground relocation never
 implicitly clear Tick `State`, Sequential history, delay/feedback state, or
@@ -101,9 +108,14 @@ physical storage cursors. From the perspective of an operation that does not
 inspect `ctx.index`, successive successfully executed Tick values form one
 continuous history; global-coordinate segments are joined at transport seams.
 Each port still projects the selected global interval onto its resolved pace
-lattice. The same shared relocation applies to **every** foreground Tick node:
-there are no per-node, per-recorder, or independently advancing foreground
-project cursors. While running, a requested foreground relocation must also
+lattice. The same logical relocation applies to **every** foreground Tick node,
+but compensation offsets may stagger the physical invocation at which each node
+encounters it. There are no independently controlled per-node or per-recorder
+project cursors. For a seek from 103 to 500, a callback two samples behind the
+reference sees 102, 103, 500 in that order, not 498, 499, 500. Apply the seam
+once at the shared logical boundary; preserve its pre-seam strips for callbacks
+that have not reached it. The audible delivery boundary and live-control timing
+are separate unresolved integration questions in the weighted timing direction. While running, a requested foreground relocation must also
 relocate the playhead (or be rejected as a separate operation), rather than
 breaking alignment.
 
@@ -188,6 +200,12 @@ its value remains available. A genuinely uncovered position uses that
 **input's** declared fallback/`neutral_value`. Known-covered data not yet
 prepared are unavailable, **not** uncovered, and never justify fallback.
 
+The applied transport selection belongs to the logical invocation being evaluated,
+including held-position selection and once-per-encounter Events. A compensated
+callback still processing pre-seam positions must not read the latest post-seam
+selection merely because it runs later. Position-addressed preparation must cover
+the required logical strips, including retained pre-seam demand.
+
 This is selection of the input's position, not a global remapping of all
 Sequential streams. Current/live Tick input values continue to follow actual
 foreground execution. A Region or Coverage **Random Access input** retains its
@@ -261,8 +279,11 @@ state, no new recorder port kind, and no per-recorder execution cursor.
 A recorder can deliberately write only while running, or can continue writing
 at the independently advancing foreground global coordinates while paused.
 An explicit foreground-relocation command can align those coordinates with
-the held playhead before recording; this relocates **all** Tick nodes. Multiple
-recorders share this coordinate, even when recording separate streams.
+the held playhead before recording; this inserts one seam traversed by **all** Tick
+nodes. Multiple recorders share the logical trajectory, even when they process its
+positions at different physical steps. Record using each authoring invocation's
+coordinate strip and authored disposition, not the reference playhead or the
+current coordinate of another recorder.
 
 ### Sampler recording files
 
@@ -365,19 +386,22 @@ obsolete request cannot indefinitely block a newer one.
 
 The executor can seal a bounded foreground prefix before an early Tick branch
 advances through it. A seek requested after the seal applies after the foreground
-consumes the prefix and the destination is ready. The prefix uses the applied
-project positions and the consecutive physical execution indices. At the cut,
+consumes the prefix and the destination is ready. The prefix uses the applied logical coordinate strips and transport selections
+for consecutive shared trajectory indices. Compensated callbacks may consume
+strips from before the reference prefix; retain those strips until no admitted
+invocation needs them. At the cut,
 stateful early branches continue from the state at the end of that prefix.
 A node with `static constexpr bool is_live = true` requires foreground time.
 `is_live` defaults to false. The requirement follows signal flow through
 every downstream node. Every Tick branch outside that set can advance ahead
 of playback, including branches with node state or feedback. A branch that
-feeds a live mixer can advance ahead if its own inputs allow it. Both branches
-use the same applied playback selection.
+feeds a live mixer can advance ahead if its own inputs allow it. Both branches use the same applied playback selection for the same logical
+invocation, not necessarily the same selection at a physical execution step.
 [Earlier opt-in prototype](historical/tick_resampler_first_proposal_2026-11-26.md#rejected-early-tick-opt-in)
 
 Early execution changes when the worker runs a callback. Given the same
-applied inputs and Tick callback ranges, the early and foreground parts
+applied inputs and logical Tick callback ranges (including their actual global
+coordinate strips), the early and foreground parts
 together preserve the Sample values, Events, port delays, and node state
 of ordinary foreground execution.
 

@@ -496,8 +496,12 @@ authoritative-empty event blocks through those same ordinary facades. The generi
 low-level sample/event ports contain no disposition pointer or state.
 
 Authored `OutputDisposition` does not automatically depend on the playhead running.
-A recorder may author with paused transport at the advancing shared foreground
-`ctx.index`, or choose to gate its writes on playback. Every eligible authored
+A recorder may author with paused transport at its logical invocation's
+`ctx.index` on the advancing shared Tick trajectory, or choose to gate its writes
+on playback. Under the [accepted weighted timing model](./connection_delay_and_weighted_compensation_direction.md#one-shared-logical-trajectory-and-node-visible-time),
+compensation may stagger the physical observation of a transport seam; recording
+uses the authoring invocation's coordinate and selection, never the latest
+reference playhead. Every eligible authored
 position must retain its `written`/`voided`/`untouched` meaning through the output's
 physical Sequential finalization window, even when Record state changes before that
 window becomes final. Recording does not gain an independently advancing write cursor.

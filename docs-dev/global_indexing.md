@@ -1,5 +1,9 @@
 # Circular Global Timeline Indexing
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The accepted weighted connection timing and shared logical trajectory supersede simultaneous node-visible relocation. The circular domain and continuous Sequential history remain. The prior contract is preserved in the [shared-coordinate snapshot](./historical/connection_delay_before_shared_trajectory_2026-11-30/global_indexing.md).
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/global_indexing.md).
+
 _Status: normative design for integer global coordinates, finite index ranges, and
 positional coverage._
 
@@ -74,10 +78,16 @@ to another global coordinate. During intentional playback pause, Tick keeps exec
 and normally advancing its own global coordinate. **A seek while paused changes only
 the selected playhead**, not the next Tick global coordinate. Resume realigns the
 next Tick coordinate to that playhead; a seek while running relocates both. The
-foreground has one shared node-visible global coordinate, not one per node or recorder.
+foreground has one shared logical trajectory of global coordinates, not one
+independently controlled trajectory per node or recorder. Compensation can stagger
+when callbacks process its positions.
 
-There are two project-coordinate trajectories (the applied playhead and the global
-Tick execution index), plus a separate hidden **physical Sequential execution cursor**.
+There are two project-coordinate trajectories (the applied playhead and the shared
+logical Tick trajectory), plus compiler-owned linear Sequential indices and physical
+storage cursors. In the fixed-rate reference model, `G(n)` maps a logical Sequential
+index `n` to its global coordinate and `ctx.index` for callback `v` at physical step
+`t` is `G(t - p_v)`, with compensation offset `p_v`. See the
+[weighted timing contract](./connection_delay_and_weighted_compensation_direction.md#one-shared-logical-trajectory-and-node-visible-time).
 Only successfully executed Tick values advance the physical cursor. At a jump in
 global coordinates, retained Sequential samples/events/history are joined by
 physical invocation order, even when their project addresses are no longer adjacent.
@@ -94,28 +104,38 @@ Sequential cursor described here.
 The global coordinate and Sequential order are intentionally different facts:
 
 ```text
-node-visible position       FractionalGlobalIndex
-physical Sequential order  compiler-owned linear cursor
+node-visible position       FractionalGlobalIndex = G(n)
+logical Sequential index   compiler-owned index n into the shared trajectory
+physical Sequential order  compiler-owned linear storage/execution cursor
 ```
 
-The cursor is not a second node time coordinate and is not exposed to node authors. It
-only addresses rings, carries, invocation queues, and other representations whose
-meaning is "the preceding/following transported value in Tick invocation order". One
-cursor may be shared by all representations on the same resolved dyadic pace. The
-compiler retains separate cursors only where distinct pace lattices consume different
-numbers of values.
+Neither linear index is a second node time coordinate or exposed to node authors.
+The physical cursor only addresses rings, carries, invocation queues, and other representations whose
+meaning is "the preceding/following transported value in Tick invocation order". A physical cursor may be shared when the compiler can address every
+represented value correctly from it. Equal pace alone does not establish that
+property across staggered seams. The concrete cursor sharing and paced coordinate
+projection plan remains an implementation question.
 
-Within one callback, each port's node-visible beginning and value count are still the
-projection of the selected global interval onto that port's lattice. After a global
+Within one callback, each port's node-visible beginning and value count are the
+projection of that callback's logical global interval onto that port's lattice. After a global
 seam, a slow lattice therefore resumes at its next legal global lattice point. Its
 physical storage cursor nevertheless follows the preceding Tick value, so Sequential
 history crosses the seam without being cleared or reinterpreted as a globally adjacent
 range.
 
 A delayed live Sequential input takes its coverage from the same retained
-physical position as its value. After a seek, subtracting the delay from the
-new global index does not find that position. This rule does not change the
-project positions used for Random Access or background replay.
+logical invocation as its value. With `.delay(L)`, that is `n - L` in the
+shared trajectory, lowered to the corresponding physical storage position. After
+a seek, subtracting the delay from the new global index does not find that position. This rule does not change the
+project positions used for Random Access or positional background replay.
+
+For `G = [100, 101, 102, 103, 500, 501, ...]`, a callback offset by two samples
+observes 102 when the unshifted reference reaches 500. It encounters the same
+103-to-500 seam two physical steps later. It never observes 498 or 499 merely
+because compensation is active. Preserve the actual strips, not a numeric
+offset from the current project coordinate. All callbacks traverse the same
+logical seam subject to their pace lattices; each still advances its State in
+Sequential order. This is the accepted design, not a claim about current source.
 
 ## Finite ranges
 

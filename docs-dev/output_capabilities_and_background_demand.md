@@ -1,5 +1,9 @@
 # Output Capabilities, Buffer Access, And Background Demand
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The new connection-delay model changes Sequential timing and feedback validation, not the output capability matrix or the semantic-SCC replay restriction.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/output_capabilities_and_background_demand.md).
+
 _Status: normative destination, accepted 2026-11-16. This contract supersedes
 previous intent treating `ephemeral`/`persisted` as mandatory cache/retention
 policies, treating `TickOutputConfig` as the only sequential output form, and
@@ -310,10 +314,11 @@ rule, its coverage is full. A downstream Sequential input applies its own
 fallback in the upstream output's gaps. See
 [Tick Output Coverage And Feedback](./tick_input_union_and_feedback_direction.md).
 
-A `.detach()` connection is a stateful Sequential feedback delay with initialized
-history. It belongs to realtime scheduling, not background replay. Even if its
-neighboring Tick computations qualify intrinsically for replay, an unresolved
-feedback SCC cannot be contextually replayed through its stateful delay.
+A semantic feedback SCC has stateful Sequential dependencies with initialized
+history. It belongs to realtime scheduling, not ordinary contextual background
+replay, even if every member qualifies intrinsically for replay. A positive
+authored `.delay(L)` outside a semantic feedback SCC is not by itself evidence
+of a feedback cycle or of available same-slice scheduling slack.
 GraphJit schedules the feedback SCC on the audio thread. Its Tick members have
 effective full live coverage. Their authored rules remain part of the
 configured graph. Explicit semantic SCC membership excludes ordinary
@@ -329,7 +334,10 @@ bounded windows to a Tick consumer's Sequential input. Circular output Coverage
 may contain gaps; the consuming Sequential input applies fallback only at
 known-absent positions. Known-covered but unavailable data are an underrun,
 not absence. The background actor prepares required windows before a pending
-running seek/resume is applied. Current applied playback continues during a
+running seek/resume is applied. With weighted timing, prepared live delivery
+must follow each callback's logical invocation and retain required pre-seam
+selection while compensated callbacks still traverse it; positional Random
+Access queries remain positional. Current applied playback continues during a
 pending running seek; preparation must not evict or starve that current demand.
 
 If an active graph outruns required preparation, its requested foreground Tick block

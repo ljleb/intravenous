@@ -1,5 +1,10 @@
 # Sequential Port Storage And Connection Planning
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The new direction supersedes the authored extra-delay, compensation exclusion, and necessary-cycle rules below. The output finalization and as-if private input-window contracts remain; derive physical read delays and in-flight windows from the weighted constraints instead. The old `.detach()` storage/identity descriptions are current-source context pending the complete migration, not the new interface.
+> Logical Sequential displacement follows the shared trajectory rather than arithmetic on `ctx.index`. Preserve the logical authoring coordinate strip, coverage and disposition through physical storage/finalization; refer to [Global Indexing](./global_indexing.md#sequential-execution-order).
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/sequential_port_storage_planning.md).
+
 _Status: current design direction for whole-project Tick execution and sequential-consumption sample/event lowering._
 
 
@@ -348,8 +353,8 @@ port windows were ordinary state owned beside its nested `State`:
 
 - a Sequential input owns the resolved values in its history window and its
   in-flight values: the values its sources have already finalized that its read delay
-  beyond their latency (compiler-owned compensation or an authored `detach()` delay)
-  has not yet let it read;
+  beyond their output finalization latency has not yet let it read. The resolved
+  physical read latency, not the authored logical delay, determines this extent;
 - a Tick sample output owns its last `history + latency` authored values before its next
   tick. Storage files each value at the index it was authored for; latency only marks
   the newest `latency` of those values as still revisable through
@@ -391,15 +396,17 @@ applies to the whole window, in the input's own timeline:
   sources have already finalized for that position. A source added by the edit
   contributes from the positions it finalizes after the cutover.
 
-The same holds for any read delay beyond the source's latency, not only for
-compiler-owned compensation: a Sequential input that reads its source through an
-authored `detach()` delay owns the values that delay has not yet let it read, and `c`
-counts both. (Newly settled 2026-11-08.)
+The same holds for the resolved read delay beyond the source's finalization
+latency. Under the 2026-11-30 direction, `c` in the input-window notation above
+counts that physical in-flight extent, not the authored `.delay(L)` amount.
+The earlier extra-delay interpretation is superseded.
 
 A fresh position of an input's window holds what freshly initialized storage would
-hold there. Storage behind a `detach()` starts at that detach's initial value: the
-authored one, otherwise the neutral value of the input it feeds. Any other fresh
-position holds the input's `neutral_value`. (Newly settled 2026-11-08.)
+hold there. The 2026-11-30 direction requires a defined logical prehistory for
+authored delayed Sample contributions and empty Event prehistory. Map that
+prehistory to resolved physical storage without changing the function. Ordinary
+fresh positions retain the input's `neutral_value`. The exact mapping and
+initial-value defaults are implementation prerequisites in the new direction.
 
 The superseded text, under which the input owned only its history, is preserved in
 [historical/input_owned_history_only_2026-11-08.md](historical/input_owned_history_only_2026-11-08.md).
@@ -420,8 +427,8 @@ The two stream kinds differ in exactly these three ways:
    again overwrites it. An event position holds a set of events, and authoring adds an
    event to it; an authored event is never removed or changed.
 2. **What a fresh position holds.** A fresh sample position holds the initial value
-   of the `detach()` it lies behind, otherwise the input's `neutral_value`. A fresh
-   event position holds no events.
+   of the authored delayed contribution where applicable, otherwise the input's
+   `neutral_value`. A fresh event position holds no events.
 3. **How several contributions to one position combine.** Sample contributions sum
    through their conversion coefficients. Event contributions merge: events are
    ordered by position, then by semantic source index, then by the order in which
@@ -434,10 +441,10 @@ ownership of the data in a stream is a defect against this section. In particula
   authored at `P` reaches the input at `P + read_latency`;
 - latency compensation equalizes the path latencies of a node's event inputs together
   with its sample inputs, so a node's inputs observe aligned positions whatever their
-  stream kind. Inside a feedback loop the same holds over the loop's edges that are
-  not detached; an input read through `detach()` keeps its authored delay, because
-  its path latency includes the node's own output path latency plus the loop's, which
-  no compensation can equalize (newly settled 2026-11-10);
+  stream kind, with the authored logical displacement of each contribution
+  preserved. The 2026-11-30 weighted model applies to all Sequential dependencies,
+  including edges within feedback SCCs. It replaces the 2026-11-10 rule that
+  excluded authored feedback edges from automatic compensation;
 - an event input owns its history and its in-flight events: the events its sources
   have already finalized that its read delay beyond their latency has not yet let it
   read. The extent rules above apply to them unchanged; and

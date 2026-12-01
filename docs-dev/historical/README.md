@@ -4,6 +4,10 @@ Everything in this directory is non-normative historical material.
 
 These documents are retained because they record deleted architectures, superseded design directions, completed migrations, profiling experiments, or implementation checkpoints that may still explain why the repository looks the way it does. They must not be treated as current requirements when they conflict with documents in the parent [`docs-dev/`](../README.md) directory.
 
+## Superseded connection timing
+
+- [Connection Delay Before Weighted Compensation (2026-11-30)](./connection_delay_before_weighted_compensation_2026-11-30/README.md) preserves the explicit necessary feedback-cut contract and pre-change implementation notes. Replaced by [Connection Delay And Weighted Latency Compensation](../connection_delay_and_weighted_compensation_direction.md).
+
 ## Superseded local installation workflows
 
 - [Wayland Cursor Return With Patched Chromium](./wayland_cursor_return_with_patched_chromium_2026-11-27.md)
@@ -353,3 +357,5 @@ Preserved before the owner separated configuration commitment from DSP readiness
 
 - [Ruler dragging before temporary pause](./playback_before_drag_pause_2026-11-17.md)
   preserves the earlier drag behavior and the timing of seek requests.
+
+- [Before the shared logical trajectory clarification (2026-11-30)](./connection_delay_before_shared_trajectory_2026-11-30/README.md): initial weighted timing patch wording, superseded by the owner-approved staggered observation of a shared logical seek seam.

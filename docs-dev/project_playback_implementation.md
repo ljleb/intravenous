@@ -5,6 +5,11 @@ tests pass and has run its benchmark. Playback is the next authorized feature.
 Builds, tests, typechecks and profiling remain owner-run; Git staging belongs
 to the owner.
 
+**2026-11-30 status qualification:** the plan and checkpoints below describe the
+pre-weighted-timing implementation. The accepted [shared trajectory contract](./global_indexing.md#sequential-execution-order)
+now supersedes simultaneous callback relocation; that migration is part of Front 7,
+not a landed change to playback source.
+
 The normative contract is
 [Project Playback And Presentation Grids](./project_playback_and_presentation_grids_direction.md).
 Implement one coherent path: `GraphExecutor` applies ordered session commands

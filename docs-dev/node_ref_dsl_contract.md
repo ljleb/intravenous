@@ -1,5 +1,9 @@
 # Node-Reference DSL Contract
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The owner-approved destination replaces the feedback-specific authoring operation with `.delay(L)` on Sample and Event expressions. Source and existing examples still use `.detach()` until implementation.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/node_ref_dsl_contract.md).
+
 ## Contexts and identities
 
 The DSL has two different node contexts.
@@ -181,7 +185,16 @@ Output-selection rules superseded on 2026-11-14 are preserved in
   delivery rules. The acyclic output has the union of the source coverages.
   A scalar operand is a full-coverage constant. Use the result in named or
   positional connections or publish it through `outputs(...)`.
-- `port.detach(loop_extra_latency)` detaches a sample or event stream with the declared extra feedback latency; `~port` uses the default latency of one sample. Sample detach also accepts an optional initial sample value. When omitted, lowering chooses the neutral value of one connected downstream sample input (if several differ, either is valid); when supplied, the override is the initial value for the detached sample storage. Bundle outputs are lowered first.
+- **Intended API (2026-11-30):** `port.delay(L)` specifies an authored logical
+  delay on a Sample or Event connection, including connections outside a feedback
+  SCC. Bundle outputs are lowered first. `L = 0` is an ordinary connection.
+  Processing latency may consume the authored delay budget; `L` is not extra
+  physical buffering and does not exclude the connection from automatic latency
+  compensation. See [weighted compensation](./connection_delay_and_weighted_compensation_direction.md)
+  for validation, initialization and unresolved unit/initial-value details.
+  The old `.detach()` and `~port` forms are current-source APIs, not compatibility
+  requirements. Whether to retain `~port` as a shorthand for `.delay(1)` is not
+  settled.
 - `GraphBuilder::outputs(...)` and `SubgraphBuilder::outputs(...)` accept sample
   and event outputs in the same call. For example,
   `g.outputs("value"_P = curve, "points"_F = points)` declares a sample output

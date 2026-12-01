@@ -1,5 +1,9 @@
 # Runtime Performance Roadmap
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The current detach-derived scheduling and storage measurements are baseline observations. Recompute slice legality from resolved causal slack before evaluating optimizations in the new model.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/runtime_performance_roadmap.md).
+
 _Status: implementation checkpoint. This note records known runtime scaling work
 without expanding the normative execution-model documents. Semantic contracts in the
 linked design documents continue to govern implementation choices._

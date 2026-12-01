@@ -1,5 +1,9 @@
 # DSP Execution And Storage Glossary
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> Use the new definitions of authored logical delay, processing latency, compensation offset, physical read latency and causal slack. Old `.detach()` names refer to source until migration.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/dsp_execution_storage_glossary.md).
+
 > **2026-11-17 owner correction:** [Tick input-union coverage and feedback](./tick_input_union_and_feedback_direction.md) governs Tick coverage. Computing a value does not itself establish coverage; the full-live override is local to feedback SCCs. The full-only November 16 wording was erroneous.
 
 _Status: normative terminology for current DSP, GraphJit, coverage, storage, and executor design documents._
@@ -86,13 +90,13 @@ Coverage/buffered output does not become a single Region buffer.
 ### Tick and Tock callbacks
 
 **Tick** (`tick()`/`tick_block()`) names realtime sequential execution, including
-stateful `.detach()` feedback; **Tock** (`tock_coverage()`) names background
+stateful feedback; **Tock** (`tock_coverage()`) names background
 position-addressed evaluation. Tick declares only Sequential outputs; Tock
 declares only Region or Coverage outputs. Both share Computed/Buffered
 realization. One concrete primitive has one primary callback domain; modules
 compose domains. A deterministic, eligible Tick computation
-may be contextually replayed off-thread, but that does not make a `.detach()`
-feedback cycle replayable.
+may be contextually replayed off-thread, but that does not make a semantic
+feedback SCC replayable.
 
 ### Scalar callback / batch callback
 
@@ -247,8 +251,8 @@ The design uses three distinct graph relations. They must not be collapsed into 
 
 The **semantic dependency graph** contains the logical sample/event dependencies
 needed to reason about semantic cycles. It is independent of output production,
-input access, and scheduling mechanism. Explicit detach/feedback edges remain
-semantic dependencies even when they are removed from same-Tick scheduling.
+input access, and scheduling mechanism. All delayed connections remain semantic dependencies even when resolved causal
+slack permits them to read finalized values from earlier execution slices.
 
 A **semantic SCC** is a strongly connected component of that relation.
 
@@ -283,16 +287,18 @@ A **background evaluation component** is a statically planned component of the
 background evaluation DAG with retained forward/reverse/evaluation ordering and
 port metadata.
 
-## Project transport coordinate semantics (clarification 2026-11-17)
+## Project transport coordinate semantics (clarified 2026-11-30)
 
 [Project Playback And Presentation Grids](./project_playback_and_presentation_grids_direction.md)
-separates the **applied project playhead** from the one shared foreground
-`ctx.index`. They are aligned while running, independent while paused. A
-paused seek changes only the applied playhead; a running seek or resume
-relocates the shared foreground global coordinate. Neither is the hidden
-physical Sequential cursor, which advances by actually executed values and
-preserves retained history across global-coordinate seams. A recorder does
-not create another node-specific cursor. Background-to-Sequential delivery
+separates the **applied project playhead** from the shared logical Tick trajectory.
+They are aligned at the reference position while running, independent while paused.
+A paused seek changes only the applied playhead; a running seek or resume inserts
+one seam in the shared Tick trajectory. A callback's `ctx.index` names its logical
+invocation on that trajectory (`G(t - p_v)` in the fixed-rate model), so callbacks
+can encounter the same seam at different physical steps. Neither the logical
+Sequential index nor the physical storage cursor is node-visible time. The latter
+preserves retained history across global-coordinate seams. A recorder does not
+create an independently controlled trajectory. Background-to-Sequential delivery
 selects at the applied playhead while paused; Random Access views retain
 ordinary positional semantics. Deadline failures do not advance physical
 Sequential history.
@@ -705,8 +711,8 @@ partitioning for correctness and coalescing for efficiency are separate stages.
 **Node-owned port state** is the semantic history/latency state of a surviving
 concrete node's ports across graph revisions. A Sequential input owns its resolved
 history and its in-flight values: the values its sources have finalized that its
-read delay beyond their latency, whether compiler-owned compensation or an authored
-`detach()` delay, has not yet let it read. (The superseded input
+resolved physical read latency beyond the source’s finalization latency has not
+yet let it read. The authored logical delay is not itself this storage extent. (The superseded input
 wording is preserved in
 [historical/input_owned_history_only_2026-11-08.md](historical/input_owned_history_only_2026-11-08.md).)
 A Tick sample output owns its last `history + latency` authored values before

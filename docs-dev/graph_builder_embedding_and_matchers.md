@@ -1,5 +1,9 @@
 # GraphBuilder Embedding, Hierarchy, And Project Port Matchers
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> Preserve authored logical delay metadata when importing/expanding connections. References to detach metadata describe the current source; the new timing must be solved on the complete realized graph, not separately at each imported boundary.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/graph_builder_embedding_and_matchers.md).
+
 _Status: direct frozen-graph embedding, explicit handle translation, and the revised
 Front 9 `ProjectNodePortMatcher` resolver are implemented. The resolver uses direct
 scope lookup, named tiled children, and no `ProjectSubgraphSelector`. Structured

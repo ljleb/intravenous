@@ -1,5 +1,10 @@
 # Graph JIT Direction
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> The new design supersedes explicit feedback-cut selection and DAG-only compensation. Resolve weighted constraints before deriving scheduling and storage; descriptions of existing `FeedForwardLatency`, detached storage and scheduling below are implementation status, not the target contract.
+> Lower callback coordinates from the shared logical trajectory (`G(t - p_v)` in the fixed-rate model), not a common current physical coordinate or a numeric subtraction from it. Scheduling choices must preserve node-visible time as well as data reads.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/graph_jit_direction.md).
+
 > **2026-11-16 normative port/executor update:** [Output Capabilities, Buffer Access, And Background Demand](./output_capabilities_and_background_demand.md)
 > supersedes older wording about output retention, whole-Region materialization,
 > and Tick-only Sequential output declarations in this document. Source-status

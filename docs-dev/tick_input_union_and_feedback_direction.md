@@ -1,5 +1,9 @@
 # Tick Output Coverage And Feedback
 
+> **2026-11-30 accepted design change:** [Connection Delay And Weighted Latency Compensation](./connection_delay_and_weighted_compensation_direction.md).
+> Semantic SCCs continue to use all dependencies, independent of declared delay and solved read delay. The new timing model does not make stateful feedback eligible for ordinary contextual replay.
+> [Pre-change snapshot](./historical/connection_delay_before_weighted_compensation_2026-11-30/tick_input_union_and_feedback_direction.md).
+
 _Status: owner direction updated 2026-11-25. Native runtime verification is
 pending._
 
@@ -54,7 +58,8 @@ applies its own fallback in the automation gaps.
 
 ## Feedback SCCs
 
-Use the semantic dependency graph, including authored `.detach()` edges, to
+Use the semantic dependency graph, including all authored `.delay(L)` connections
+(regardless of solved causal slack), to
 identify feedback strongly connected components (SCCs). A feedback component
 contains multiple mutually dependent nodes or an actual self-loop; singleton
 acyclic components are not feedback.
