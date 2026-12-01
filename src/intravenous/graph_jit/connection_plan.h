@@ -447,6 +447,14 @@ struct ManualSampleRoutePlan {
     std::vector<NodeBundleHandle> detach_sources{};
 };
 
+struct TickSequentialInputSlots {
+    // Absolute slot indices within the kind-specific TickRuntimePlan arrays.
+    std::map<NodeBundlePortId, std::size_t, NodeBundlePortIdLess> by_port{};
+    // Concrete input indices in the same order as each slot array.
+    std::vector<std::size_t> sample_inputs{};
+    std::vector<std::size_t> event_inputs{};
+};
+
 struct ConnectionAnalysisPlan {
     std::vector<ManualSampleRoutePlan> manual_sample_routes{};
     NodeBundleHandle boundary_bundle = 0;
@@ -466,6 +474,7 @@ struct ConnectionAnalysisPlan {
     // the background/background topology. Later lowering/runtime stages retain and
     // reuse it instead of rediscovering either graph view.
     BackgroundEvaluationPlan background{};
+    TickSequentialInputSlots tick_sequential_inputs{};
 };
 
 // Queries shared by connection analysis, realtime scheduling, and port grouping.

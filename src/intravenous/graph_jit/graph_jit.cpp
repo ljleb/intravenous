@@ -3879,6 +3879,30 @@ struct OperationByTarget {
 using EventMaterializers = std::unordered_map<
     std::size_t, OperationByTarget<EventMaterializationPlan>>;
 
+enum class BackgroundRootOperation : std::uint8_t {
+    forward,
+    reverse,
+    evaluate,
+};
+
+struct BackgroundRootInvocation {
+    BackgroundNodeIndex node;
+    std::size_t primitive;
+};
+
+struct BackgroundRootGroup {
+    std::size_t begin;
+    std::size_t count;
+    bool batched;
+};
+
+struct BackgroundRootSchedule {
+    std::vector<BackgroundRootInvocation> calls;
+    std::vector<BackgroundRootGroup> groups;
+};
+
+using BackgroundRootSchedules = std::array<BackgroundRootSchedule, 3>;
+
 struct DeclarationPlan {
     // Both layouts and the storage plan are indexed in primitive order.
     NodeLayout node_layout{};
@@ -3892,6 +3916,7 @@ struct DeclarationPlan {
     // Compile-time lookup by working Event representation index.
     std::vector<std::optional<std::size_t>> retained_event_sequences{};
     EventMaterializers event_materializers{};
+    BackgroundRootSchedules background_roots{};
 };
 
 // The project module imports a package callback by declaring the symbol
@@ -4026,6 +4051,7 @@ struct LoweringPlan {
     std::vector<LiveTickCoverageHistoryPlan> live_coverage_histories{};
     TockStateLayout tock_state_layout{};
     PackageImportPlan imports{};
+    BackgroundRootSchedules background_roots{};
     ConfigurationPlan configurations{};
     RealtimePortStateRealizations realtime_port_state_realizations{};
     RealtimeTransitionBindings transition_bindings{};
@@ -27125,13 +27151,14 @@ class TickRuntimeAssembly {
 
 public:
     /// Bind runtime access and capture slots to the prepared background plan.
-    /// @param plan Supplies ports and storage and receives Tick slot records.
+    /// @param connections Supplies ports and receives the Tick slot mappings.
     /// @param topology Maps producer callbacks to their slice schedule.
     /// @param block_size Maximum execution length of the root call.
-    TickRuntimeAssembly(BackgroundEvaluationPlan& plan,
+    TickRuntimeAssembly(ConnectionAnalysisPlan& connections,
         TickRegionTopology const& topology, std::size_t block_size)
-        : plan(plan), topology(topology), block_size(block_size),
-          runtime(plan.tick_runtime)
+        : plan(connections.background), topology(topology),
+          block_size(block_size), runtime(plan.tick_runtime),
+          sequential(connections.tick_sequential_inputs)
     {}
 
     /// Rebuild slot ranges in node order, then verify their storage references.
@@ -27140,6 +27167,7 @@ public:
         if (block_size == 0)
             return Error("GraphJit Tick runtime maximum block size is zero");
         runtime = {};
+        sequential = {};
         runtime.nodes.resize(plan.nodes.size());
         index_input_storage();
         for (BackgroundNodeIndex node = 0; node < plan.nodes.size(); ++node) {
@@ -27154,6 +27182,7 @@ private:
     TickRegionTopology const& topology;
     std::size_t block_size;
     decltype(plan.tick_runtime)& runtime;
+    TickSequentialInputSlots& sequential;
     using SubsetStorage = std::span<PortStorageIndex const>;
     PortMap<std::vector<SubsetStorage>>
         target_storage;
@@ -27234,12 +27263,19 @@ private:
 
     /// Add an invocation-supplied Continuous or Event input.
     /// @param port Logical background input.
-    /// @param kind Continuous or Event stream.
+    /// @param input Concrete callback input and stream kind served by the slot.
     /// @param indices Storage used to materialize the input window.
     /// @param slots Callback's node-local counts.
-    void append_sequential_input(BackgroundPortIndex port, PortKind kind,
+    void append_sequential_input(
+        BackgroundPortIndex port, NodeBundlePortId input,
         StorageIndices const& indices, SlotRange& slots)
     {
+        auto const kind = input.port_kind;
+        auto& inputs = kind == PortKind::sample
+            ? sequential.sample_inputs : sequential.event_inputs;
+        // A later slot for the same input wins the storage lookup.
+        sequential.by_port.insert_or_assign(input, inputs.size());
+        inputs.push_back(input.port_index);
         if (kind == PortKind::sample) {
             auto binding = tick_sample_input_binding(plan, port, indices);
             runtime.sequential_sample_inputs.push_back(std::move(binding));
@@ -27273,8 +27309,10 @@ private:
     /// Bind invocation slots for one logical Tick input. A solely current
     /// Tick source needs no invocation slot.
     /// @param index Background input of the concrete node.
+    /// @param bundle Concrete callback that owns this invocation.
     /// @param slots Invocation's ranges and counts under construction.
-    Result<> bind_input(BackgroundPortIndex index, SlotRange& slots)
+    Result<> bind_input(BackgroundPortIndex index, NodeBundleHandle bundle,
+                        SlotRange& slots)
     {
         if (index >= plan.ports.size())
             return Error(
@@ -27288,8 +27326,10 @@ private:
             return Error(
                 "GraphJit Tick Sequential input has no compatible storage");
         if (needs_storage) return {};
+        auto const port_index = port.configured_port.port_index;
+        NodeBundlePortId const input{bundle, port.kind, port_index};
         if (sequential)
-            append_sequential_input(index, port.kind, storage.sequential, slots);
+            append_sequential_input(index, input, storage.sequential, slots);
         if (port.random_access_input)
             append_random_access_input(
                 index, port.kind, storage.random_access, slots);
@@ -27357,7 +27397,7 @@ private:
         auto const& owner = plan.nodes[node];
         if (owner.authored_tock_execution) return {};
         for (auto input : owner.inputs) {
-            auto bound = bind_input(input, slots);
+            auto bound = bind_input(input, owner.bundle, slots);
             if (!bound) return bound;
         }
         std::optional<CaptureShape> shape;
@@ -27372,92 +27412,26 @@ private:
 } // namespace
 
 /// Assign the invocation slots and persisted output captures that Tick uses.
-/// @param plan Background storage and port bindings, updated with Tick slots.
+/// @param plan Background bindings and compiler-side Tick slot mappings.
 /// @param topology Semantic callback regions and their slice limits.
 /// @param maximum_block_size Maximum project length of one Tick root call.
 std::expected<void, std::string> finalize_tick_runtime_plan(
-    BackgroundEvaluationPlan& plan, TickRegionTopology const& topology,
+    ConnectionAnalysisPlan& plan, TickRegionTopology const& topology,
     std::size_t maximum_block_size)
 {
     return TickRuntimeAssembly(plan, topology, maximum_block_size).build();
 }
 
-using TickSequentialSlot = std::expected<std::optional<std::size_t>, std::string>;
-
-/// Compare a Sequential slot with its expected owner and configured port.
-/// @param background Owns the logical ports referenced by invocation bindings.
-/// @param node Expected owner of the slot in the background plan.
-/// @param port Configured port identity to match within the owner's slot range.
-/// @param bound_port Logical port index carried by the invocation binding.
-std::expected<bool, std::string> matches_tick_sequential_port(
-    BackgroundEvaluationPlan const& background, BackgroundNodeIndex node,
-    NodeBundlePortId port, BackgroundPortIndex bound_port)
+/// Look up the invocation slot supplying a configured Sequential input.
+/// @param plan Owns the compiled mapping from input to absolute slot index.
+/// @param port Concrete Continuous or Event input to resolve.
+std::optional<std::size_t> tick_sequential_slot(
+    ConnectionAnalysisPlan const& plan, NodeBundlePortId port)
 {
-    if (bound_port >= background.ports.size())
-        return std::unexpected(
-            "GraphJit Tick invocation references a missing Sequential port");
-    auto const& candidate = background.ports[bound_port];
-    if (candidate.node != node)
-        return std::unexpected(
-            "GraphJit Tick invocation Sequential port belongs to another node");
-    return candidate.kind == port.port_kind
-        && candidate.configured_port.port_index == port.port_index;
-}
-
-/// Find the latest matching slot and verify the whole invocation range.
-/// @param background Owns logical ports for checking storage bindings.
-/// @param node Background node that owns the invocation range.
-/// @param port Configured input whose slot is requested.
-/// @param slots All Sequential slots of the input's value or Event kind.
-/// @param begin First slot of this node's range.
-/// @param count Number of slots in the range.
-TickSequentialSlot find_tick_sequential_slot(
-    BackgroundEvaluationPlan const& background, BackgroundNodeIndex node,
-    NodeBundlePortId port, auto const& slots, std::size_t begin,
-    std::size_t count)
-{
-    if (!byte_extent_fits(slots.size(), begin, count))
-        return std::unexpected(
-            "GraphJit Tick invocation has an invalid Sequential input range");
-    std::optional<std::size_t> found;
-    for (auto slot = begin; slot < begin + count; ++slot) {
-        auto const matches = matches_tick_sequential_port(
-            background, node, port, slots[slot].port);
-        if (!matches) return std::unexpected(std::move(matches.error()));
-        if (*matches) found = slot;
-    }
-    return found;
-}
-
-/// Find an input supplied to Tick by an external background invocation.
-/// @param background Supplies the invocation and its typed input slots.
-/// @param bundle Owner of the input.
-/// @param kind Selects the Continuous or Event slot table.
-/// @param input_index Configured position of the requested input.
-TickSequentialSlot external_tick_sequential_slot(
-    BackgroundEvaluationPlan const& background, NodeBundleHandle bundle,
-    PortKind kind, std::size_t input_index)
-{
-    if (kind != PortKind::sample && kind != PortKind::event)
-        return std::unexpected(
-            "GraphJit Tick invocation Sequential input "
-            "has an invalid port kind");
-    auto const& nodes = background.bundle_to_background_node;
-    if (bundle >= nodes.size() || !nodes[bundle]) return std::nullopt;
-    auto const node = *nodes[bundle];
-    auto const& runtime = background.tick_runtime;
-    if (node >= runtime.nodes.size())
-        return std::unexpected(
-            "GraphJit background bundle references a missing Tick invocation");
-    auto const& call = runtime.nodes[node];
-    auto const port = NodeBundlePortId{bundle, kind, input_index};
-    if (kind == PortKind::sample)
-        return find_tick_sequential_slot(background, node, port,
-            runtime.sequential_sample_inputs, call.sequential_sample_begin,
-            call.sequential_sample_count);
-    return find_tick_sequential_slot(background, node, port,
-        runtime.sequential_event_inputs, call.sequential_event_begin,
-        call.sequential_event_count);
+    auto const& slots = plan.tick_sequential_inputs.by_port;
+    auto const found = slots.find(port);
+    if (found == slots.end()) return std::nullopt;
+    return found->second;
 }
 
 /// Bind background storage and Tick invocation slots after scheduling.
@@ -27479,13 +27453,147 @@ std::expected<ConnectionAnalysisPlan, std::string> plan_background_bindings(
     // Batch admission consumes capture slice sizes. Accepted Event storage
     // supplies capture capacity later in bind_background_implementations().
     if (auto tick = finalize_tick_runtime_plan(
-            background, plan.schedule.topology, scheduled.kernel_block_size); !tick) {
+            plan, plan.schedule.topology, scheduled.kernel_block_size); !tick) {
         return std::unexpected(std::move(tick.error()));
     }
     return std::move(plan);
 }
 
 namespace {
+
+using BackgroundBatchMember = std::string PrimitiveCallbackPlan::*;
+
+/// Select the imported batch symbol belonging to a background phase.
+/// @param phase Direction of coverage propagation or Tock evaluation.
+BackgroundBatchMember background_batch_member(BackgroundRootOperation phase)
+{
+    using Callbacks = PrimitiveCallbackPlan;
+    using enum BackgroundRootOperation;
+    switch (phase) {
+        case forward: return &Callbacks::propagate_forward_coverage_batch;
+        case reverse: return &Callbacks::propagate_reverse_coverage_batch;
+        case evaluate: return &Callbacks::tock_coverage_batch;
+    }
+    std::unreachable();
+}
+
+/// Check for an authored reverse callback with requirements to propagate.
+/// @param node Background node and its input requirement slots.
+bool authored_reverse_required(BackgroundNodePlan const& node)
+{
+    return node.authored_reverse_coverage
+        && node.accumulators.input_requirement_count != 0;
+}
+
+/// Select the ordered ready groups for a background phase.
+/// @param plan Supplies the coverage and evaluation traversals.
+/// @param phase Selects the traversal whose order must be preserved.
+auto const& background_ready_groups(BackgroundEvaluationPlan const& plan,
+    BackgroundRootOperation phase)
+{
+    using enum BackgroundRootOperation;
+    if (phase == forward) return plan.forward_ready_groups;
+    if (phase == reverse) return plan.reverse_ready_groups;
+    return plan.evaluation_ready_groups;
+}
+
+/// Identify nodes that contribute an operation in this background phase.
+/// @param phase Coverage direction or Tock evaluation.
+/// @param node Authored callbacks and replay roles in the checked plan.
+bool participates_in_background_root(
+    BackgroundRootOperation phase, BackgroundNodePlan const& node)
+{
+    using enum BackgroundRootOperation;
+    switch (phase) {
+        case forward:
+            return node.authored_forward_coverage
+                || node.uses_tick_forward_coverage;
+        case reverse:
+            return authored_reverse_required(node)
+                || node.uses_replay_reverse_coverage;
+        case evaluate:
+            return node.authored_tock_execution || node.replays_tick;
+    }
+    std::unreachable();
+}
+
+/// Confirm this ready member can use the same native batch entry point.
+/// @param phase Background root whose batch is being considered.
+/// @param node Facts that determine whether this member must enter the batch.
+/// @param symbol Imported callback for this member's phase.
+/// @param first First batch symbol selected for the group, updated on use.
+bool shares_background_batch(BackgroundRootOperation phase,
+    BackgroundNodePlan const& node, std::string_view symbol,
+    std::string_view& first)
+{
+    if (!node.authored_tock_execution) return false;
+    auto const reverse = phase == BackgroundRootOperation::reverse;
+    if (reverse && !node.accumulators.input_requirement_count) return true;
+    if (symbol.empty()) return false;
+    if (first.empty()) first = symbol;
+    return first == symbol;
+}
+
+class BackgroundRootScheduler {
+    using Result = std::expected<void, std::string>;
+    BackgroundEvaluationPlan const& plan;
+    std::span<std::optional<std::size_t> const> primitives;
+    std::span<PrimitiveCallbackPlan const> callbacks;
+    BackgroundRootOperation phase;
+    BackgroundBatchMember batch_member;
+    BackgroundRootSchedule schedule;
+
+public:
+    /// Decide batch or scalar dispatch once the background imports are known.
+    /// @param background Traversals whose ready order is fixed.
+    /// @param by_node Validated concrete primitive index per background node.
+    /// @param imports Callback names indexed in the same primitive order.
+    /// @param operation Coverage direction or Tock evaluation.
+    BackgroundRootScheduler(BackgroundEvaluationPlan const& background,
+        std::span<std::optional<std::size_t> const> by_node,
+        std::span<PrimitiveCallbackPlan const> imports,
+        BackgroundRootOperation operation)
+        : plan(background), primitives(by_node), callbacks(imports),
+          phase(operation), batch_member(background_batch_member(operation))
+    {}
+
+    /// Record the participating callbacks of all ready groups in order.
+    std::expected<BackgroundRootSchedule, std::string> build()
+    {
+        for (auto const& group : background_ready_groups(plan, phase)) {
+            auto ready = append_group(group);
+            if (!ready) return std::unexpected(std::move(ready.error()));
+        }
+        return std::move(schedule);
+    }
+
+private:
+    /// Apply the whole-group batch rule while recording participating calls.
+    /// @param group Background nodes ready together in the planned order.
+    Result append_group(std::span<BackgroundNodeIndex const> group)
+    {
+        auto const begin = schedule.calls.size();
+        auto may_batch = group.size() > 1;
+        std::string_view first_symbol;
+        constexpr auto missing = "GraphJit background root lost a primitive";
+        for (auto const index : group) {
+            if (index >= primitives.size()) return std::unexpected(missing);
+            auto const primitive = primitives[index];
+            auto const bound = primitive && *primitive < callbacks.size();
+            if (!bound) return std::unexpected(missing);
+            auto const& node = plan.nodes[index];
+            auto const& symbol = callbacks[*primitive].*batch_member;
+            may_batch = may_batch
+                && shares_background_batch(phase, node, symbol, first_symbol);
+            if (!participates_in_background_root(phase, node)) continue;
+            schedule.calls.push_back({index, *primitive});
+        }
+        auto const count = schedule.calls.size() - begin;
+        auto const batched = may_batch && count > 1;
+        if (count) schedule.groups.push_back({begin, count, batched});
+        return {};
+    }
+};
 
 class BackgroundCallbackBindings {
     using Result = std::expected<void, std::string>;
@@ -27525,6 +27633,23 @@ public:
             if (!result) return result;
         }
         return {};
+    }
+
+    /// Schedule each phase using the concrete callback identities just bound.
+    /// @param imports Selects scalar and batch entry points in primitive order.
+    std::expected<BackgroundRootSchedules, std::string> schedule_roots(
+        PackageImportPlan const& imports) const
+    {
+        BackgroundRootSchedules roots;
+        if (background_.empty()) return roots;
+        for (std::size_t index = 0; index < roots.size(); ++index) {
+            auto const phase = static_cast<BackgroundRootOperation>(index);
+            auto root = BackgroundRootScheduler(background_, primitive_by_node_,
+                imports.primitive_callbacks, phase).build();
+            if (!root) return Error(std::move(root.error()));
+            roots[index] = std::move(*root);
+        }
+        return roots;
     }
 
 private:
@@ -27691,12 +27816,17 @@ private:
 /// @param analysis Concrete primitive inventory and implementation metadata.
 /// @param layout Final file recording declarations.
 /// @param event_ports Event storage selected for the realtime root.
-std::expected<void, std::string> bind_background_implementations(
+/// @param imports Exact callback symbols for each concrete primitive.
+std::expected<BackgroundRootSchedules, std::string>
+bind_background_implementations(
     BackgroundEvaluationPlan& background, GraphAnalysis const& analysis,
-    NodeLayout const& layout, EventPortBindingPlan const& event_ports)
+    NodeLayout const& layout, EventPortBindingPlan const& event_ports,
+    PackageImportPlan const& imports)
 {
-    return BackgroundCallbackBindings(background, analysis, event_ports)
-        .bind(layout);
+    BackgroundCallbackBindings bindings(background, analysis, event_ports);
+    auto ready = bindings.bind(layout);
+    if (!ready) return std::unexpected(std::move(ready.error()));
+    return bindings.schedule_roots(imports);
 }
 
 } // namespace iv::graph_jit::detail
@@ -35132,17 +35262,15 @@ private:
         if (facts.has_realtime_connection) return {};
         auto const& bundles = graph.node_bundles;
         auto const config = bundles.resolve_sample_input(input.port()).config;
-        auto invocation = external_tick_sequential_slot(
-            connections.background, input.bundle, PortKind::sample, input.index);
-        if (!invocation) return std::unexpected(std::move(invocation.error()));
-        if (!*invocation && !is_sequential(config)) {
+        auto const invocation = tick_sequential_slot(connections, input.port());
+        if (!invocation && !is_sequential(config)) {
             auto& binding = input_binding(input);
             binding.random_access = true;
             binding.channel_layout = config.channel_layout;
             return {};
         }
         describe_disconnected_history(input, config.channel_layout);
-        if (*invocation) return request_invocation_input(input);
+        if (invocation) return request_invocation_input(input);
         if (facts.needs_control_timeline)
             return request_input_timeline(
                 input.primitive, input.index, input.position);
@@ -39974,12 +40102,10 @@ private:
         PrimitiveEventInputBindingPlan& binding, EventInputPortId input)
     {
         if (binding.storage) return {};
-        auto slot = external_tick_sequential_slot(
-            connections.background, input.bundle, PortKind::event, input.port);
-        if (!slot) return std::unexpected(std::move(slot.error()));
-        if (*slot) return bind_invocation_input(binding, input, **slot);
-
         auto const id = event_endpoint_port(input);
+        auto const slot = tick_sequential_slot(connections, id);
+        if (slot) return bind_invocation_input(binding, input, *slot);
+
         auto const config = graph.node_bundles.resolve_event_input(id).config;
         if (!is_sequential(config)) {
             binding.random_access = true;
@@ -47308,23 +47434,26 @@ std::expected<RealtimeRootLowering, std::string> admit_steady_tick_layout(
 /// @param input Expanded graph and its accepted implementations.
 /// @param inventory Indexed mapping from configured bundle to primitive.
 /// @param analysis Validated primitives that own the declared callbacks.
-/// @param connections Analyzed routes whose background bindings are finalized.
+/// @param schedule Analyzed routes and imports for the background roots.
 /// @param ports Solved port configuration for the declaration callbacks.
 /// @param tick Accepted Tick layouts for Continuous and Event ports.
 std::expected<DeclarationPlan, std::string> declare_steady_node_storage(
     LoweringInput const& input, GraphAnalysis const& analysis,
-    RealtimePortInventory const& inventory, ConnectionAnalysisPlan& connections,
+    RealtimePortInventory const& inventory, SteadyGraphSchedule& schedule,
     ResolvedPortRealization const& ports,
     RealtimePortPlans& tick)
 {
+    auto& connections = schedule.connections;
     auto& continuous = tick.sample_ports;
     auto& events = tick.event_ports;
     auto declarations = plan_declarations(
         input, analysis, inventory, connections, ports, continuous, events);
     if (!declarations) return declarations;
-    auto background = bind_background_implementations(
-        connections.background, analysis, declarations->node_layout, events);
-    if (!background) return std::unexpected(std::move(background.error()));
+    auto const& layout = declarations->node_layout;
+    auto roots = bind_background_implementations(
+        connections.background, analysis, layout, events, schedule.imports);
+    if (!roots) return std::unexpected(std::move(roots.error()));
+    declarations->background_roots = std::move(*roots);
     return declarations;
 }
 
@@ -47393,6 +47522,7 @@ SteadyLoweringPlan assemble_steady_lowering_plan(
             .live_coverage_histories = std::move(declarations.live_coverage_histories),
             .tock_state_layout = std::move(declarations.tock_state_layout),
             .imports = std::move(schedule.imports),
+            .background_roots = std::move(declarations.background_roots),
             .configurations = std::move(configs),
             .realtime_port_state_realizations = std::move(state.realizations),
             .transition_bindings = std::move(state.cutover),
@@ -47421,7 +47551,7 @@ std::expected<SteadyLoweringPlan, std::string> declare_steady_layout(
         input, ports, facts, schedule, *inventory);
     if (!realtime) return std::unexpected(std::move(realtime.error()));
     auto declarations = declare_steady_node_storage(
-        input, analysis, *inventory, connections, ports, realtime->ports);
+        input, analysis, *inventory, schedule, ports, realtime->ports);
     if (!declarations) return std::unexpected(std::move(declarations.error()));
     auto state = declare_steady_port_state(
         input, analysis, *inventory, connections, *declarations, realtime->ports);
@@ -47839,11 +47969,8 @@ llvm::Value* byte_offset_pointer(
         name);
 }
 
-enum class BackgroundRootOperation : std::uint8_t {
-    forward,
-    reverse,
-    evaluate,
-};
+using detail::BackgroundRootOperation;
+using detail::BackgroundRootInvocation;
 
 /// Define the external entry of one background operation.
 /// @param module Project LLVM module owning the entry point.
@@ -47874,6 +48001,7 @@ public:
         BackgroundRootOperation operation)
         : module(output), plan(lowering), configurations(configs),
           phase(operation), context(output.getContext()),
+          schedule(plan.background_roots[static_cast<std::size_t>(phase)]),
           function(create_background_root_function(output, symbol)),
           builder(llvm::BasicBlock::Create(context, "entry", function)),
           pointer_type(llvm::PointerType::getUnqual(context)),
@@ -47885,7 +48013,7 @@ public:
     std::expected<llvm::Function*, std::string> build()
     {
         guard_batch_frame();
-        for (auto const& group : ready_groups()) {
+        for (auto const& group : schedule.groups) {
             auto emitted = emit_ready_group(group);
             if (!emitted) return std::unexpected(std::move(emitted.error()));
         }
@@ -47899,6 +48027,7 @@ private:
     BackgroundConfigurationGlobals& configurations;
     BackgroundRootOperation phase;
     llvm::LLVMContext& context;
+    detail::BackgroundRootSchedule const& schedule;
     llvm::Function* function;
     llvm::IRBuilder<> builder;
     llvm::PointerType* pointer_type;
@@ -47908,27 +48037,16 @@ private:
     llvm::Value* batch = &*function->arg_begin();
     llvm::Value* nodes = nullptr;
 
-    /// Return the ready groups for the selected direction or evaluation.
-    std::vector<std::vector<BackgroundNodeIndex>> const& ready_groups() const
-    {
-        auto const& background = plan.connections.background;
-        using enum BackgroundRootOperation;
-        if (phase == forward) return background.forward_ready_groups;
-        if (phase == reverse) return background.reverse_ready_groups;
-        return background.evaluation_ready_groups;
-    }
-
-    /// Emit a native batch when the group shares a callback and shape.
-    /// @param group Independent nodes in the traversal's current ready group.
-    /// @return An error if an assigned callback or configuration is missing.
+    /// Emit the selected native batch or the scalar calls in ready order.
+    /// @param group Accepted range of calls and its dispatch decision.
     std::expected<void, std::string> emit_ready_group(
-        std::span<BackgroundNodeIndex const> group)
+        detail::BackgroundRootGroup const& group)
     {
-        auto batched = try_emit_authored_batch(group);
-        if (!batched) return std::unexpected(std::move(batched.error()));
-        if (*batched) return {};
-        for (auto const node : group) {
-            auto emitted = emit_node(node);
+        auto const calls = std::span{schedule.calls}.subspan(
+            group.begin, group.count);
+        if (group.batched) return emit_selected_batch(calls);
+        for (auto const& call : calls) {
+            auto emitted = emit_node(call);
             if (!emitted) return emitted;
         }
         return {};
@@ -47954,32 +48072,6 @@ private:
         builder.SetInsertPoint(invalid);
         builder.CreateRetVoid();
         builder.SetInsertPoint(ready);
-    }
-
-    /// Identify the validated primitive that backs a logical background node.
-    /// @param node Node index in the background invocation.
-    std::expected<std::size_t, std::string> primitive_for(
-        BackgroundNodeIndex node) const
-    {
-        auto const& background = plan.connections.background.nodes;
-        if (node >= background.size()) {
-            return std::unexpected(
-                "GraphJit background execution order "
-                "references a missing node");
-        }
-        auto const bundle = background[node].bundle;
-        auto const& index = plan.primitive_by_bundle;
-        if (bundle >= index.size() || !index[bundle]) {
-            return std::unexpected(
-                "GraphJit background plan references a non-primitive node");
-        }
-        auto const primitive = *index[bundle];
-        if (primitive >= configurations.size()
-            || primitive >= plan.primitive_storage.size()) {
-            return std::unexpected(
-                "GraphJit background node has no configuration/storage plan");
-        }
-        return primitive;
     }
 
     /// Address one BackgroundNodeCall within the generated root's node array.
@@ -48143,7 +48235,6 @@ private:
                  builder, node_frame, context_offset, "background.context")});
     }
 
-    using BatchSymbol = std::string detail::PrimitiveCallbackPlan::*;
     struct BackgroundBatchAbi {
         std::size_t scalar_context;
         std::size_t lane_context;
@@ -48155,82 +48246,39 @@ private:
         std::size_t span_data;
         std::size_t span_extent;
         BackgroundNodeActivity activity;
-        BatchSymbol callback;
     };
 
     /// Read the native byte layout for one reflected batch ABI.
     /// @param scalar_context Location of a node's normal callback context.
     /// @param activity Runtime flag for this phase.
-    /// @param callback Field naming the selected batch implementation.
     template<class Lane, class Batch>
     static BackgroundBatchAbi batch_abi(std::size_t scalar_context,
-        BackgroundNodeActivity activity, BatchSymbol callback)
+        BackgroundNodeActivity activity)
     {
         using Span = ReflectedSpan<Lane const>;
         auto const lanes = offsetof(Batch, lanes);
         return {scalar_context, offsetof(Lane, context), offsetof(Lane, node_data),
             sizeof(Lane), alignof(Lane), sizeof(Batch), alignof(Batch),
             lanes + offsetof(Span, pointer), lanes + offsetof(Span, extent),
-            activity, callback};
+            activity};
     }
 
-    /// Choose the lane layout and callback for the current background phase.
+    /// Choose the native lane layout for the current background phase.
     BackgroundBatchAbi select_batch_abi() const
     {
         using Operation = BackgroundRootOperation;
         using Activity = BackgroundNodeActivity;
-        using Callbacks = detail::PrimitiveCallbackPlan;
         if (phase == Operation::forward)
             return batch_abi<ReflectedNodeForwardCoverageBatchLane,
                 ReflectedNodeForwardCoverageBatchContext>(offsets.forward_context,
-                Activity::forward, &Callbacks::propagate_forward_coverage_batch);
+                Activity::forward);
         if (phase == Operation::reverse)
             return batch_abi<ReflectedNodeReverseCoverageBatchLane,
                 ReflectedNodeReverseCoverageBatchContext>(offsets.reverse_context,
-                Activity::reverse, &Callbacks::propagate_reverse_coverage_batch);
+                Activity::reverse);
         return batch_abi<ReflectedNodeTockCoverageBatchLane,
             ReflectedNodeTockCoverageBatchContext>(offsets.tock_context,
-            Activity::evaluate, &Callbacks::tock_coverage_batch);
-    }
-
-    struct BackgroundBatchCandidate {
-        BackgroundNodeIndex node;
-        std::size_t primitive;
-    };
-
-    struct BackgroundBatchGroup {
-        std::vector<BackgroundBatchCandidate> candidates;
-        std::string_view callback;
-    };
-
-    /// Check whether a node can join this native batch. Reverse operations
-    /// skip consumers with no input requirements. Missing or differing
-    /// callbacks require scalar execution for the group.
-    /// @param batch Accumulates nodes using the same callback.
-    /// @param node Candidate in the current ready group.
-    /// @param abi Callback family selected for this phase.
-    std::expected<bool, std::string> consider_batch_candidate(
-        BackgroundBatchGroup& batch, BackgroundNodeIndex node,
-        BackgroundBatchAbi const& abi)
-    {
-        auto const& facts = plan.connections.background.nodes;
-        if (node >= facts.size())
-            return std::unexpected(
-                "GraphJit background batch references a missing node");
-        auto const& owner = facts[node];
-        if (!owner.authored_tock_execution) return false;
-        auto const reverse = phase == BackgroundRootOperation::reverse;
-        if (reverse && owner.accumulators.input_requirement_count == 0)
-            return true;
-        auto primitive = primitive_for(node);
-        if (!primitive) return std::unexpected(std::move(primitive.error()));
-        auto const& callbacks = plan.imports.primitive_callbacks[*primitive];
-        auto const& symbol = callbacks.*abi.callback;
-        if (symbol.empty()) return false;
-        if (batch.callback.empty()) batch.callback = symbol;
-        if (symbol != batch.callback) return false;
-        batch.candidates.push_back({node, *primitive});
-        return true;
+            Activity::evaluate);
     }
 
     struct BackgroundBatchStorage {
@@ -48286,7 +48334,7 @@ private:
     /// @param node Candidate with its background frame and configuration index.
     /// @param batch Storage for all currently active lanes.
     /// @param abi Phase flag and native batch layout.
-    void collect_batch_lane(BackgroundBatchCandidate node,
+    void collect_batch_lane(BackgroundRootInvocation node,
         BackgroundBatchStorage batch, BackgroundBatchAbi const& abi)
     {
         emit_for_active_node(node.node, abi.activity, [&](auto* frame) {
@@ -48338,55 +48386,40 @@ private:
     /// @param node Candidate whose frame supplies the hook.
     /// @param activity The same gate used when adding this node's lane.
     void finalize_batch_member(
-        BackgroundBatchCandidate node, BackgroundNodeActivity activity)
+        BackgroundRootInvocation node, BackgroundNodeActivity activity)
     {
         emit_for_active_node(node.node, activity, [&](auto* frame) {
             finalize_evaluation(frame);
         });
     }
 
-    /// Validate and emit the selected native batch, including Tock hooks.
-    /// @param group At least two compatible nodes in ready order.
-    /// @param abi Callback and native lane geometry for this phase.
-    std::expected<bool, std::string> emit_selected_batch(
-        BackgroundBatchGroup const& group, BackgroundBatchAbi const& abi)
+    /// Emit an admitted native batch with its Tock hooks when required.
+    /// @param calls Ordered lanes already admitted for this phase.
+    std::expected<void, std::string> emit_selected_batch(
+        std::span<BackgroundRootInvocation const> calls)
     {
-        auto* callback = module.getFunction(group.callback);
+        auto const abi = select_batch_abi();
+        auto const& functions = plan.imports.primitive_callbacks;
+        auto const member = detail::background_batch_member(phase);
+        auto const first = calls.front().primitive;
+        auto* callback = module.getFunction(functions[first].*member);
         if (!callback)
             return std::unexpected(
                 "GraphJit background batch references an unimported callback");
-        auto const count = group.candidates.size();
+        auto const count = calls.size();
         if (count > std::numeric_limits<std::size_t>::max() / abi.lane_size)
             return std::unexpected(
                 "GraphJit background batch lane storage overflows size_t");
-        for (auto const node : group.candidates) {
-            auto config = configurations.require(node.primitive);
-            if (!config) return std::unexpected(std::move(config.error()));
+        for (auto const& call : calls) {
+            auto config = configurations.require(call.primitive);
+            if (!config) return config;
         }
         auto const batch = allocate_batch_lanes(count, abi);
-        for (auto node : group.candidates) collect_batch_lane(node, batch, abi);
+        for (auto call : calls) collect_batch_lane(call, batch, abi);
         invoke_batch(callback, batch, abi);
-        if (phase != BackgroundRootOperation::evaluate) return true;
-        for (auto node : group.candidates) finalize_batch_member(node, abi.activity);
-        return true;
-    }
-
-    /// Emit a native batch only if at least two nodes share a callback.
-    /// @param group Independent background nodes in the current ready group.
-    /// @return True if emitted, false to emit the scalar path, or an error.
-    std::expected<bool, std::string> try_emit_authored_batch(
-        std::span<BackgroundNodeIndex const> group)
-    {
-        if (group.size() < 2) return false;
-        auto const abi = select_batch_abi();
-        BackgroundBatchGroup batch;
-        batch.candidates.reserve(group.size());
-        for (auto node : group) {
-            auto compatible = consider_batch_candidate(batch, node, abi);
-            if (!compatible || !*compatible) return compatible;
-        }
-        if (batch.candidates.size() < 2) return false;
-        return emit_selected_batch(batch, abi);
+        if (phase != BackgroundRootOperation::evaluate) return {};
+        for (auto call : calls) finalize_batch_member(call, abi.activity);
+        return {};
     }
 
     /// Emit one package callback when a background operation is requested.
@@ -48445,7 +48478,7 @@ private:
         BackgroundNodePlan const& facts)
     {
         using enum BackgroundNodeActivity;
-        if (authored_reverse_required(facts)) {
+        if (detail::authored_reverse_required(facts)) {
             auto const& callbacks = plan.imports.primitive_callbacks[primitive];
             return emit_authored_operation(node, primitive, reverse,
                 callbacks.propagate_reverse_coverage, offsets.reverse_context,
@@ -48457,14 +48490,6 @@ private:
             emit_generated(frame, offsets.replay_reverse, offsets.reverse_context);
         });
         return {};
-    }
-
-    /// Check for an authored reverse callback with downstream requirements.
-    /// @param node Node whose reverse callback consumes requirement slots.
-    static bool authored_reverse_required(BackgroundNodePlan const& node)
-    {
-        return node.authored_reverse_coverage
-            && node.accumulators.input_requirement_count != 0;
     }
 
     struct ReplayInvocation {
@@ -48717,43 +48742,19 @@ private:
             "has no authored Tock callback");
     }
 
-    /// Check whether this node participates in the emitted traversal.
-    /// @param node Capabilities declared by background planning.
-    bool participates_in_phase(BackgroundNodePlan const& node) const
+    /// Emit one prepared scalar background call.
+    /// @param call Logical invocation and its bound primitive.
+    std::expected<void, std::string> emit_node(BackgroundRootInvocation call)
     {
+        auto const [node, primitive] = call;
+        auto const& facts = plan.connections.background.nodes[node];
         using enum BackgroundRootOperation;
         switch (phase) {
-            case forward:
-                return node.authored_forward_coverage || node.uses_tick_forward_coverage;
-            case reverse:
-                return authored_reverse_required(node) || node.uses_replay_reverse_coverage;
-            case evaluate:
-                return node.authored_tock_execution || node.replays_tick;
+            case forward: return emit_forward(node, primitive, facts);
+            case reverse: return emit_reverse(node, primitive, facts);
+            case evaluate: return emit_evaluate(node, primitive, facts);
         }
-        return false;
-    }
-
-    /// Emit the applicable background operation for a single ready node.
-    /// @param node Logical node in the accepted background schedule.
-    std::expected<void, std::string> emit_node(BackgroundNodeIndex node)
-    {
-        auto const& nodes = plan.connections.background.nodes;
-        if (node >= nodes.size()) {
-            return std::unexpected(
-                "GraphJit background execution order "
-                "references a missing node");
-        }
-        auto const& facts = nodes[node];
-        if (!participates_in_phase(facts)) return {};
-        auto primitive = primitive_for(node);
-        if (!primitive) return std::unexpected(std::move(primitive.error()));
-        using enum BackgroundRootOperation;
-        switch (phase) {
-            case forward: return emit_forward(node, *primitive, facts);
-            case reverse: return emit_reverse(node, *primitive, facts);
-            case evaluate: return emit_evaluate(node, *primitive, facts);
-        }
-        return {};
+        std::unreachable();
     }
 
 };
@@ -49432,26 +49433,25 @@ enum class ContinuousMirrorPhase {
 
 /// Limit a cutover mirror so it does not overwrite inherited samples.
 /// @param mirror Copy operation that keeps a cutover representation current.
-/// @param cutover_indices Cells storing the live cutover positions.
+/// @param storage Finalized snapshot cells and their cursor lookup.
 /// @param target Physical target view used to find the matching cell.
 /// @param first_frame Earliest successor-relative position to mirror.
 /// @param missing_cell Diagnostic when the operation cannot locate its cutover
 /// cell.
 std::expected<void, std::string> limit_continuous_transition_mirror(
     detail::SampleMaterializationPlan& mirror,
-    std::span<SampleRealtimePortStateCutoverIndex const> cutover_indices,
+    RealtimePortStateTransitionStorage const& storage,
     SampleRealtimePortStateStorageView const& target,
     std::int64_t first_frame,
     char const* missing_cell)
 {
     auto const cursor = target.sequential_cursor_node_storage_offset;
-    auto const cell = std::ranges::find_if(
-        cutover_indices,
-        [&](SampleRealtimePortStateCutoverIndex const& index) {
-            return cursor && index.sequential_cursor_node_storage_offset == *cursor;
-        });
-    if (cell == cutover_indices.end()) return std::unexpected(missing_cell);
-    mirror.transition_cutover_index_storage_offset = cell->node_storage_offset;
+    auto const& cells = storage.cutover_cell_by_cursor;
+    if (!cursor) return std::unexpected(missing_cell);
+    auto const cell = cells.find(*cursor);
+    if (cell == cells.end()) return std::unexpected(missing_cell);
+    auto const& offset = storage.plan.sample_cutover_indices[cell->second];
+    mirror.transition_cutover_index_storage_offset = offset.node_storage_offset;
     mirror.transition_first_frame = first_frame;
     return {};
 }
@@ -49955,9 +49955,8 @@ private:
         auto const& dest = transfer.target_storage;
         mirror.transition_channels = {dest.representation_channel};
         if (!range.first_frame) return {};
-        auto const& cutover = allocated.plan.sample_cutover_indices;
         return limit_continuous_transition_mirror(
-            mirror, cutover, dest, *range.first_frame,
+            mirror, allocated, dest, *range.first_frame,
             "GraphJit transition input suffix lost its cutover index cell");
     }
 
@@ -50276,8 +50275,7 @@ private:
         if (-static_cast<std::int64_t>(mirror_delay) >= window_end) return mirror;
 
         // Preserve values already installed by the cutover.
-        auto const& indices = allocated.plan.sample_cutover_indices;
-        auto limited = limit_continuous_transition_mirror(mirror, indices,
+        auto limited = limit_continuous_transition_mirror(mirror, allocated,
             transfer.target_storage, window_end,
             "GraphJit transition source suffix lost its cutover index cell");
         if (!limited) return std::unexpected(std::move(limited.error()));
@@ -52128,7 +52126,12 @@ struct RegionGroupingKeys {
 /// Group equivalent native requests without validating the same request twice.
 /// @param request The region's bound callbacks and lowered operations.
 RegionGroupingKeys region_grouping_keys(
-    PreparedRegionSpecializationRequest const& prepared);
+    RegionSpecializationRequest const& request);
+
+/// Lay out the workspace used by one validated specialization structure.
+/// @param request Validated region with fixed reflected record sizes.
+std::expected<PreparedRegionSpecializationRequest, std::string>
+prepare_region_workspace(RegionSpecializationRequest const& request);
 
 /// Combine the validated structure with the selected immutable bindings.
 /// @param structure The key of the region's runtime binding structure.
@@ -54317,46 +54320,6 @@ private:
         std::size_t count;
     };
 
-    /// Match one runtime Sequential slot to the concrete callback input.
-    /// @param port_index Logical background port referenced by the slot.
-    /// @param range Identifies the expected owner and port kind.
-    /// @param inputs Number of declared inputs on the callback.
-    std::expected<std::size_t, std::string> input_for_tick_slot(
-        BackgroundPortIndex port_index, TickSlotRange range, std::size_t inputs)
-    {
-        auto const& ports = lowering_.connections.background.ports;
-        if (port_index >= ports.size())
-            return invalid(
-                "GraphJit Tick Sequential binding references a missing port");
-        auto const& port = ports[port_index];
-        auto const index = port.configured_port.port_index;
-        if (port.node != range.node || port.kind != range.kind || index >= inputs)
-            return invalid("GraphJit Tick Sequential binding "
-                "has no matching primitive input");
-        return index;
-    }
-
-    /// Resolve a slice of the invocation's Sequential inputs in slot order.
-    /// @param bindings Runtime slots for this stream kind.
-    /// @param range Selects the primitive's slice and expected port kind.
-    /// @param inputs Number of inputs declared by the primitive's callback.
-    /// @param result Receives one concrete input index for each slot.
-    Checked resolve_tick_inputs(auto const& bindings, TickSlotRange range,
-        std::size_t inputs, std::vector<std::size_t>& result)
-    {
-        if (range.begin > bindings.size() || range.count > bindings.size() - range.begin)
-            return invalid(
-                "GraphJit Tick Sequential binding range is out of bounds");
-        result.reserve(range.count);
-        for (std::size_t slot = 0; slot < range.count; ++slot) {
-            auto const port = bindings[range.begin + slot].port;
-            auto input = input_for_tick_slot(port, range, inputs);
-            if (!input) return invalid(std::move(input.error()));
-            result.push_back(*input);
-        }
-        return {};
-    }
-
     /// Check that every bound channel has the required retained storage.
     /// @param channels Resolved primitive input channels or realtime operands.
     Checked validate_timeline_channels(auto const& channels)
@@ -54411,25 +54374,22 @@ private:
         return {};
     }
 
-    /// Resolve Continuous and Event slot inputs from the same invocation.
-    /// @param tick Destination for mappings in Sequential slot order.
-    /// @param node Logical background owner of the invocation.
-    /// @param index Primitive used to check both declared input counts.
-    Checked resolve_sequential_tick_inputs(RootTickSlots& tick,
-        BackgroundNodeIndex node, std::size_t index)
+    /// Copy the accepted callback input indices in invocation order.
+    /// @param tick Receives its Continuous and Event input mappings.
+    void bind_sequential_tick_inputs(RootTickSlots& tick)
     {
-        auto const& runtime = lowering_.connections.background.tick_runtime;
+        auto const& index = lowering_.connections.tick_sequential_inputs;
         auto const& slots = tick.invocation;
-        auto const samples = plan_.sample_ports.primitives[index].inputs.size();
-        auto const events = plan_.event_ports.primitives[index].inputs.size();
-        auto sample = resolve_tick_inputs(runtime.sequential_sample_inputs,
-            {node, PortKind::sample, slots.sequential_sample_begin, slots.sequential_sample_count},
-            samples, tick.sample_inputs);
-        if (!sample) return sample;
-        return resolve_tick_inputs(runtime.sequential_event_inputs,
-            {node, PortKind::event, slots.sequential_event_begin, slots.sequential_event_count},
-            events, tick.event_inputs);
+        auto const samples = std::span{index.sample_inputs}.subspan(
+            slots.sequential_sample_begin, slots.sequential_sample_count);
+        auto const events = std::span{index.event_inputs}.subspan(
+            slots.sequential_event_begin, slots.sequential_event_count);
+        tick.sample_inputs.assign(samples.begin(), samples.end());
+        tick.event_inputs.assign(events.begin(), events.end());
     }
+
+    static constexpr auto missing_sequential_input =
+        "GraphJit Tick Sequential binding has no matching primitive input";
 
     /// Choose overlay or timeline delivery at each mapped Continuous input.
     /// @param tick Invocation slots and their concrete input mappings.
@@ -54439,7 +54399,9 @@ private:
         auto const& inputs = plan_.sample_ports.primitives[index].inputs;
         auto const& primitive = plan_.primitives[index];
         for (std::size_t slot = 0; slot < tick.sample_inputs.size(); ++slot) {
-            auto const& input = inputs[tick.sample_inputs[slot]];
+            auto const port = tick.sample_inputs[slot];
+            if (port >= inputs.size()) return invalid(missing_sequential_input);
+            auto const& input = inputs[port];
             auto valid = validate_tick_sample_input(input, primitive);
             if (!valid) return valid;
             auto& destination = input.channels.empty() ? tick.sample_overlay_slots
@@ -54457,6 +54419,7 @@ private:
         auto const& inputs = plan_.event_ports.primitives[index].inputs;
         for (std::size_t slot = 0; slot < tick.event_inputs.size(); ++slot) {
             auto const port = tick.event_inputs[slot];
+            if (port >= inputs.size()) return invalid(missing_sequential_input);
             auto const& input = inputs[port];
             auto valid = validate_tick_event_input(input);
             if (!valid) return valid;
@@ -54573,8 +54536,7 @@ private:
             return invalid(
                 "GraphJit Tick invocation map references a missing node");
         RootTickSlots tick{.invocation = runtime.nodes[node]};
-        auto mapped = resolve_sequential_tick_inputs(tick, node, index);
-        if (!mapped) return mapped;
+        bind_sequential_tick_inputs(tick);
         auto samples = classify_tick_sample_inputs(tick, index);
         if (!samples) return samples;
         auto event_slots = classify_tick_event_inputs(tick, index);
@@ -55786,7 +55748,6 @@ private:
         std::vector<std::size_t> begin_cursors{};
         std::vector<std::size_t> sample_representations{};
         std::size_t project_cursor = no_index;
-        std::size_t workspace_size = 0;
     };
 
     /// Resolve a Continuous representation's address for use by native code.
@@ -56297,9 +56258,8 @@ private:
         }
         auto const& representations = result.sample_representations;
         request.sample_representation_count = representations.size();
-        auto prepared = prepare_region_specialization_request(request);
-        if (!prepared) return RegionError(std::move(prepared.error()));
-        result.workspace_size = prepared->workspace_size;
+        if (!region_specialization_request_is_complete(request))
+            return RegionError("GraphJit region specialization is incomplete");
         return result;
     }
 
@@ -56314,6 +56274,7 @@ private:
         std::string first_value_key;
         std::size_t first = 0;
         bool several_values = false;
+        std::size_t workspace_size = 0;
         std::optional<RegionSpecializationCode> code{};
     };
 
@@ -56360,9 +56321,7 @@ private:
             specializations_->region_kept_on_interpreter(planned.error());
             return;
         }
-        PreparedRegionSpecializationRequest const prepared{
-            planned->request, planned->workspace_size};
-        auto keys = region_grouping_keys(prepared);
+        auto keys = region_grouping_keys(planned->request);
         auto group = specialization_group(
             candidates, std::move(keys.structure),
             std::move(keys.immutable_values));
@@ -56370,9 +56329,10 @@ private:
     }
 
     /// Track the root workspace needed by every installed specialization.
-    /// @param region Specialized steps, references and workspace byte count.
+    /// @param region Specialized steps and references used by this region.
+    /// @param bytes Workspace size of the accepted structure group.
     void reserve_specialization_workspace(
-        PlannedRegionSpecialization const& region)
+        PlannedRegionSpecialization const& region, std::size_t bytes)
     {
         auto& steps = plan_.maximum_specialization_steps;
         auto& cursors = plan_.maximum_specialization_begin_indices;
@@ -56381,7 +56341,7 @@ private:
         steps = std::max(steps, region.steps.size());
         cursors = std::max(cursors, region.begin_cursors.size());
         storage = std::max(storage, region.sample_representations.size());
-        workspace = std::max(workspace, region.workspace_size);
+        workspace = std::max(workspace, bytes);
     }
 
     /// Resolve code once per group in first-use order.
@@ -56407,23 +56367,26 @@ private:
             return provider.region_specialization_reused(group.code);
         auto& request = planned.request;
         if (group.several_values) clear_specialization_constants(request);
+        auto prepared = prepare_region_workspace(request);
+        if (!prepared)
+            return provider.region_kept_on_interpreter(prepared.error());
+        group.workspace_size = prepared->workspace_size;
         std::string_view values;
         if (!group.several_values) values = group.first_value_key;
         auto key = region_code_key(*group.structure, values);
-        PreparedRegionSpecializationRequest const prepared{
-            request, planned.workspace_size};
-        group.code = provider.region_specialization(prepared, std::move(key));
+        group.code = provider.region_specialization(*prepared, std::move(key));
     }
 
     /// Bind one region to shared code using its own storage and cursors.
     /// @param candidate Region and its actual addresses and workspace needs.
-    /// @param code The group's resolution, empty on interpreter fallback.
+    /// @param group The compiled code and workspace shared by this structure.
     void install_specialization(SpecializationCandidate& candidate,
-        std::optional<RegionSpecializationCode> const& code)
+        SpecializationStructureGroup const& group)
     {
+        auto const& code = group.code;
         if (!code || !code->function) return;
         auto& planned = candidate.planned;
-        reserve_specialization_workspace(planned);
+        reserve_specialization_workspace(planned, group.workspace_size);
         auto& region = plan_.regions[candidate.region];
         region.specialization = RootRegionSpecialization{
             .function = code->function,
@@ -56478,9 +56441,10 @@ private:
         for (std::size_t index = 0; index < count; ++index)
             prepare_specialization_candidate(index, candidates);
         resolve_specialization_groups(candidates);
-        for (auto& candidate : candidates.ordered)
-            install_specialization(
-                candidate, candidates.groups[candidate.group].code);
+        for (auto& candidate : candidates.ordered) {
+            auto const& group = candidates.groups[candidate.group];
+            install_specialization(candidate, group);
+        }
         auto const groups = plan_.execution.ready_groups.size();
         for (std::size_t index = 0; index < groups; ++index)
             bind_specialized_ready_group(index);
@@ -61884,11 +61848,10 @@ std::string region_values_key(RegionSpecializationRequest const& request)
 }
 
 /// Assign independent keys for one structure and its particular constants.
-/// @param prepared Checked bindings of every scheduled callback.
+/// @param request Checked bindings of every scheduled callback.
 RegionGroupingKeys region_grouping_keys(
-    PreparedRegionSpecializationRequest const& prepared)
+    RegionSpecializationRequest const& request)
 {
-    auto const& request = prepared.request;
     return {region_structure_key(request), region_values_key(request)};
 }
 
@@ -61924,31 +61887,58 @@ std::string region_specialization_structure_key(
     return region_structure_key(request);
 }
 
-/// Measure the workspace needed by the specialization's local bindings.
-/// @param request Region operations and callback bindings to lay out.
-std::optional<std::size_t> region_specialization_workspace_size(
-    RegionSpecializationRequest const& request) noexcept
+namespace {
+
+/// Reserve a reflected record and return its aligned byte offset.
+/// @param end First free byte, advanced past the reserved record.
+/// @param bytes Template length, which may be zero for an empty binding array.
+std::optional<std::size_t> reserve_region_workspace(
+    std::size_t& end, std::size_t bytes) noexcept
 {
-    std::size_t size = 0;
-    auto take = [&](std::size_t bytes) {
-        auto const alignment = alignof(std::max_align_t);
-        auto const remainder = size % alignment;
-        auto const padding = remainder == 0 ? 0 : alignment - remainder;
-        bytes = std::max<std::size_t>(bytes, 1);
-        if (!count_sum_fits(size, padding)
-            || !count_sum_fits(size + padding, bytes)) {
-            return false;
-        }
-        size += padding + bytes;
-        return true;
-    };
-    for (auto const& step : request.steps) {
-        auto const fits = take(step.inputs.size()) && take(step.outputs.size())
-            && take(step.context.size());
-        if (!fits) return std::nullopt;
-    }
-    return size;
+    constexpr auto alignment = alignof(std::max_align_t);
+    auto const remainder = end % alignment;
+    auto const padding = remainder == 0 ? 0 : alignment - remainder;
+    bytes = std::max<std::size_t>(bytes, 1);
+    if (!count_sum_fits(end, padding)) return std::nullopt;
+    auto const offset = end + padding;
+    if (!count_sum_fits(offset, bytes)) return std::nullopt;
+    end = offset + bytes;
+    return offset;
 }
+
+/// Plan the three local record offsets of a native Tick callback.
+/// @param step Reflected binding and context templates supplying byte counts.
+/// @param end First free byte in the region workspace.
+std::optional<RegionSpecializationWorkspaceStep> plan_region_workspace_step(
+    RegionSpecializationStepRequest const& step, std::size_t& end) noexcept
+{
+    auto const inputs = reserve_region_workspace(end, step.inputs.size());
+    if (!inputs) return std::nullopt;
+    auto const outputs = reserve_region_workspace(end, step.outputs.size());
+    if (!outputs) return std::nullopt;
+    auto const context = reserve_region_workspace(end, step.context.size());
+    if (!context) return std::nullopt;
+    return RegionSpecializationWorkspaceStep{*inputs, *outputs, *context};
+}
+
+/// Assign and check all record offsets for a specialization's workspace.
+/// @param request Validated callback templates in native execution order.
+std::expected<PreparedRegionSpecializationRequest, std::string>
+prepare_region_workspace(RegionSpecializationRequest const& request)
+{
+    PreparedRegionSpecializationRequest prepared{request, 0, {}};
+    prepared.workspace_steps.reserve(request.steps.size());
+    constexpr auto overflow = "GraphJit region workspace overflows";
+    auto& end = prepared.workspace_size;
+    for (auto const& step : request.steps) {
+        auto offsets = plan_region_workspace_step(step, end);
+        if (!offsets) return std::unexpected(overflow);
+        prepared.workspace_steps.push_back(*offsets);
+    }
+    return prepared;
+}
+
+} // namespace
 
 } // namespace iv::graph_jit
 
@@ -62215,16 +62205,16 @@ class RegionFunctionEmitter {
 public:
     /// Prepare to specialize one Tick region in a project LLVM module.
     /// @param output Module receiving the compiled region function.
-    /// @param specialization Step bindings, layout, and slice schedule.
+    /// @param specialization Validated bindings, workspace, and slice schedule.
     /// @param callbacks Imported callback symbols by specialization step.
-    /// @param workspace_bytes Validated size of the caller's workspace.
-    RegionFunctionEmitter(
-        llvm::Module& output, RegionSpecializationRequest const& specialization,
-        std::span<std::string const> callbacks, std::size_t workspace_bytes)
-        : module(output), request(specialization), tick_blocks(callbacks),
-          required_workspace(workspace_bytes), context(output.getContext()),
+    RegionFunctionEmitter(llvm::Module& output,
+        PreparedRegionSpecializationRequest const& specialization,
+        std::span<std::string const> callbacks)
+        : module(output), request(specialization.request),
+          workspace_steps(specialization.workspace_steps),
+          tick_blocks(callbacks), context(output.getContext()),
           emit(output), builder(emit.builder()),
-          written(contents, workspace_bytes)
+          written(contents, specialization.workspace_size)
     {}
 
     /// Build the executable and report the known bytes it writes in workspace.
@@ -62234,10 +62224,6 @@ public:
     {
         open_function(function_name);
         emit_local_contexts();
-        if (workspace_offset != required_workspace) {
-            return std::unexpected(
-                "GraphJit region specialization workspace layout disagrees");
-        }
         load_representation_addresses();
         if (!request.operations_per_slice) emit_root_prologue();
         emit_slice_loop();
@@ -62249,8 +62235,8 @@ public:
 private:
     llvm::Module& module;
     RegionSpecializationRequest const& request;
+    std::span<RegionSpecializationWorkspaceStep const> workspace_steps;
     std::span<std::string const> tick_blocks;
-    std::size_t required_workspace;
     llvm::LLVMContext& context;
     SpecializationEmitter emit;
     llvm::IRBuilder<>& builder;
@@ -62281,7 +62267,6 @@ private:
 
     std::vector<LocalStep> locals;
     std::size_t begin_index = 0;
-    std::size_t workspace_offset = 0;
     RegionSpecializationWorkspaceContents contents;
     WorkspaceRecorder written;
     std::vector<llvm::Value*> local_sample_representations;
@@ -62333,19 +62318,6 @@ private:
 
     }
 
-    /// Reserve an aligned workspace span used by the generated callback.
-    /// @param size Number of bytes in the reflected record or binding array.
-    /// @return Its LLVM address and static offset in the workspace.
-    std::pair<llvm::Value*, std::size_t> local_bytes(std::size_t size)
-    {
-        auto const alignment = alignof(std::max_align_t);
-        auto const remainder = workspace_offset % alignment;
-        if (remainder != 0) workspace_offset += alignment - remainder;
-        auto const offset = workspace_offset;
-        workspace_offset += std::max<std::size_t>(size, 1);
-        return {emit.at(workspace, offset), offset};
-    }
-
     using StepRequest = RegionSpecializationStepRequest;
     using StepRecord = RegionSpecializationStep;
     using TickContext = ReflectedNodeTickContext;
@@ -62375,15 +62347,18 @@ private:
         return emit.load_pointer(record, offsetof(StepRecord, context));
     }
 
-    /// Reserve the step's prepared input, output and callback records in
-    /// the same order used to compute the required workspace size.
-    /// @param local Receives addresses and byte offsets of all three records.
-    /// @param step Supplies the known template size of each record.
-    void allocate_local_step(LocalStep& local, StepRequest const& step)
+    /// Bind the step's local records at their prepared workspace offsets.
+    /// @param local Receives the offsets and LLVM addresses of the records.
+    /// @param offsets Accepted locations of the input, output, and context.
+    void bind_local_workspace(
+        LocalStep& local, RegionSpecializationWorkspaceStep offsets)
     {
-        std::tie(local.inputs, local.inputs_offset) = local_bytes(step.inputs.size());
-        std::tie(local.outputs, local.outputs_offset) = local_bytes(step.outputs.size());
-        std::tie(local.context, local.context_offset) = local_bytes(step.context.size());
+        local.inputs_offset = offsets.inputs;
+        local.outputs_offset = offsets.outputs;
+        local.context_offset = offsets.context;
+        local.inputs = emit.at(workspace, offsets.inputs);
+        local.outputs = emit.at(workspace, offsets.outputs);
+        local.context = emit.at(workspace, offsets.context);
     }
 
     struct LocalBindingArray {
@@ -62631,7 +62606,7 @@ private:
         LocalStep local;
         auto* record = emit.at(steps, index * sizeof(StepRecord));
         auto* prepared = load_local_step(step, record, local);
-        allocate_local_step(local, step);
+        bind_local_workspace(local, workspace_steps[index]);
         initialize_local_bindings(local, step, prepared);
         initialize_local_context(local, step, prepared);
         record_mutable_bindings(local, step);
@@ -63095,11 +63070,7 @@ prepare_region_specialization_request(
     if (!region_specialization_request_is_complete(request))
         return std::unexpected(
             "GraphJit region specialization request is incomplete");
-    auto const size = region_specialization_workspace_size(request);
-    if (!size)
-        return std::unexpected(
-            "GraphJit region specialization workspace overflows");
-    return PreparedRegionSpecializationRequest{request, *size};
+    return prepare_region_workspace(request);
 }
 
 /// Emit native code for a checked region and bind the selected callbacks.
@@ -63113,13 +63084,13 @@ emit_region_specialization(llvm::Module& module,
     std::string const& function_name, std::span<std::string const> tick_blocks)
 {
     auto const& request = prepared.request;
-    if (tick_blocks.size() != request.steps.size())
+    auto const count = request.steps.size();
+    if (tick_blocks.size() != count || prepared.workspace_steps.size() != count)
         return std::unexpected(
             "GraphJit region specialization request is incomplete");
     if (module.getNamedValue(function_name))
         return std::unexpected("GraphJit region specialization name collides");
-    RegionFunctionEmitter emitter(
-        module, request, tick_blocks, prepared.workspace_size);
+    RegionFunctionEmitter emitter(module, prepared, tick_blocks);
     return emitter.build(function_name);
 }
 
@@ -67967,6 +67938,7 @@ public:
             .plan = std::move(plan),
             .sample_suffix_targets = std::move(suffix_targets),
             .event_suffix_targets = std::move(event_suffix_targets),
+            .cutover_cell_by_cursor = std::move(cutover_cell_by_cursor),
         };
     }
 
@@ -67985,6 +67957,7 @@ private:
     // of a transition-only input, keyed by that cursor's offset.
     using CursorCell = std::pair<std::size_t, NodeLayout::RegionHandle>;
     std::vector<CursorCell> cutover_index_cells;
+    std::unordered_map<std::size_t, std::size_t> cutover_cell_by_cursor;
     template<class Group>
     class SuffixGroups {
         PortMap<std::array<std::vector<Group>, 2>> by_port;
@@ -68470,11 +68443,8 @@ private:
     /// @param cursor Byte offset of the Sequential cursor to snapshot.
     void require_cutover_cell(std::size_t cursor)
     {
-        auto const exists = std::ranges::any_of(
-            cutover_index_cells, [cursor](auto const& cell) {
-                return cell.first == cursor;
-            });
-        if (exists) return;
+        auto const next = cutover_index_cells.size();
+        if (!cutover_cell_by_cursor.try_emplace(cursor, next).second) return;
         auto const region = layout_builder.declare_raw_region(
             sizeof(std::uint64_t), alignof(std::uint64_t));
         cutover_index_cells.emplace_back(cursor, region);

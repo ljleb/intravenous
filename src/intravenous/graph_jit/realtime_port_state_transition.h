@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace iv::graph_jit {
@@ -206,6 +207,8 @@ struct RealtimePortStateTransitionStorage {
     // The region handle binds the suffix while the transfer uses byte offsets.
     std::vector<SuffixTarget> sample_suffix_targets{};
     std::vector<SuffixTarget> event_suffix_targets{};
+    // Sequential cursor offset to its position in plan.sample_cutover_indices.
+    std::unordered_map<std::size_t, std::size_t> cutover_cell_by_cursor{};
 };
 
 // Fully checked cutover program. Construction validates every cold descriptor,

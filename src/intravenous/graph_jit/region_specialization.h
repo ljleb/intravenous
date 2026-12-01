@@ -215,17 +215,19 @@ std::string region_specialization_key(RegionSpecializationRequest const& request
 std::string region_specialization_structure_key(
     RegionSpecializationRequest const& request);
 
-// Reusable per-call storage for the request's binding and context copies. One
-// root call needs only the largest specialized region's workspace because its
-// regions run serially.
-std::optional<std::size_t> region_specialization_workspace_size(
-    RegionSpecializationRequest const& request) noexcept;
+struct RegionSpecializationWorkspaceStep {
+    std::size_t inputs;
+    std::size_t outputs;
+    std::size_t context;
+};
 
-// A validated request and its measured workspace. Removing immutable input
+// A validated request and the offsets to use for its local binding copies.
+// One root needs only the largest region's workspace. Removing immutable input
 // values after grouping preserves validation and the workspace layout.
 struct PreparedRegionSpecializationRequest {
     RegionSpecializationRequest const& request;
     std::size_t workspace_size;
+    std::vector<RegionSpecializationWorkspaceStep> workspace_steps;
 };
 
 std::expected<PreparedRegionSpecializationRequest, std::string>
